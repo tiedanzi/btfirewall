@@ -1,7 +1,8 @@
 /* 智御防火墙 前端逻辑 (依赖宝塔面板内嵌jQuery) */
 var BFW = (function () {
   var NAME = 'btfirewall';
-  var PAGE = { page: 1, total: 0 };
+  var PAGE = { page: 1, total: 0, rows: [] };
+  var RECENT_ROWS = [];
 
   function api(method, data, cb) {
     data = data || {};
@@ -88,6 +89,7 @@ var BFW = (function () {
     'p-version': function () { loadBackups(); },
     'p-waf': function () { loadWafStatus(); },
     'p-data': function () { },
+    'p-settings': function () { loadSettingsPage(); },
     'p-perm': function () { loadPerm(); loadAudit(1); }
   };
   function go(id) {
@@ -194,8 +196,9 @@ var BFW = (function () {
 
   function loadRecent() {
     api('GetLogs', { page: 1, limit: 8 }, function (r) {
-      if (!r.status) { $('#ov-recent').html('<div class="empty">暂无攻击日志</div>'); return; }
+      if (!r.status) { RECENT_ROWS = []; $('#ov-recent').html('<div class="empty">暂无攻击日志</div>'); return; }
       var rows = r.data.rows || [];
+      RECENT_ROWS = rows;
       if (!rows.length) { $('#ov-recent').html('<div class="empty">暂无攻击日志</div>'); return; }
       var h = '<table><tr><th>时间</th><th>IP</th><th>类型</th><th>URI</th><th>级别</th></tr>';
       rows.forEach(function (x) {
@@ -417,6 +420,7 @@ var BFW = (function () {
     port_proto: '端口', ip_black: 'IP黑名单', ip_white: 'IP白名单', ip_region: '地区', freq: '频率'
   };
   window.BFW_RULE_NAMES = RULE_NAMES;
+  var RULE_CACHE = {}, REGION_ROWS = [];
   function ruleTable(rules, type) {
     if (!rules || !rules.length) return '<div class="empty">暂无规则</div>';
     var deployable = ['sqli', 'xss', 'upload', 'trojan', 'bot', 'path_scan', 'url', 'ua',
@@ -438,14 +442,93 @@ var BFW = (function () {
         '<td>' + (r.hits || 0) + ' / ' + (r.fp || 0) + '</td>' +
         '<td>' + esc(r.source || 'manual') + '</td>' +
         '<td><span class="switch ' + (r.on ? 'on' : '') + '" onclick="BFW.toggleRule(\'' + type + '\',\'' + jsq(r.id) + '\',' + (!r.on) + ')"><i></i></span></td>' +
-        '<td><button class="btn sm err" onclick="BFW.delRule(\'' + type + '\',\'' + jsq(r.id) + '\')">删除</button></td></tr>';
+        '<td><button class="btn sm" onclick="BFW.editRule(\'' + type + '\',\'' + jsq(r.id) + '\')">编辑</button>' +
+        '<button class="btn sm err" onclick="BFW.delRule(\'' + type + '\',\'' + jsq(r.id) + '\')">删除</button></td></tr>';
     });
     return h + '</table>';
   }
   function loadRules(type, sel) {
     api('GetRules', { rule_type: type }, function (r) {
       if (!r.status) { $(sel).html('<div class="empty">加载失败: ' + esc(r.msg || '') + '</div>'); return; }
+      RULE_CACHE[type] = r.data || [];
       $(sel).html(ruleTable(r.data, type));
+    });
+  }
+
+  function findRule(type, id) {
+    var lists = [RULE_CACHE[type], IPS.rows, REGION_ROWS];
+    for (var i = 0; i < lists.length; i++) {
+      var rows = lists[i] || [];
+      for (var j = 0; j < rows.length; j++) {
+        if (String(rows[j].id) === String(id)) return rows[j];
+      }
+    }
+    return null;
+  }
+  function editRule(type, id) {
+    var r = findRule(type, id);
+    if (!r) return toast('未找到规则，请刷新后重试', true);
+    var isFreq = type === 'freq';
+    var lv = ['low', 'medium', 'high', 'critical'];
+    var h = '<h4>编辑规则</h4>' +
+      '<label>名称</label><input id="er-name" value="' + esc(r.name || '') + '">' +
+      '<label>内容（正则/关键词/IP）</label><input id="er-pattern" value="' + esc(r.pattern || '') + '">' +
+      '<label>级别</label><select id="er-level">' + lv.map(function (x) {
+        return '<option value="' + x + '"' + (r.level === x ? ' selected' : '') + '>' + x + '</option>';
+      }).join('') + '</select>' +
+      '<label>动作</label><select id="er-mode">' +
+      '<option value="block"' + (r.mode === 'block' ? ' selected' : '') + '>拦截</option>' +
+      '<option value="log"' + (r.mode === 'log' ? ' selected' : '') + '>仅记录</option>' +
+      (type === 'ip_black' || type === 'ip_white' ? '' : '<option value="allow"' + (r.mode === 'allow' ? ' selected' : '') + '>放行</option>') +
+      '</select>' +
+      (isFreq ? '<label>速率（如 10r/s）</label><input id="er-rate" value="' + esc(r.rate || '') + '">' +
+        '<label>突发</label><input id="er-burst" value="' + (r.burst || 0) + '">' : '') +
+      '<label>备注</label><input id="er-note" value="' + esc(r.note || '') + '">' +
+      '<p><button class="btn primary" onclick="BFW.doEditRule(\'' + type + '\',\'' + jsq(id) + '\')">保存</button>' +
+      ' <button class="btn" onclick="BFW.closeModal()">取消</button></p>';
+    openModal(h);
+  }
+  function doEditRule(type, id) {
+    var payload = {
+      rule_type: type, id: id,
+      name: $.trim($('#er-name').val() || ''),
+      pattern: $.trim($('#er-pattern').val() || ''),
+      level: $('#er-level').val(), mode: $('#er-mode').val(),
+      note: $.trim($('#er-note').val() || '')
+    };
+    if (type === 'freq') {
+      payload.rate = $.trim($('#er-rate').val() || '');
+      payload.burst = $.trim($('#er-burst').val() || '0');
+    }
+    api('UpdateRule', payload, function (r) {
+      toast(r.msg || (r.status ? '规则已更新' : '更新失败'), !r.status);
+      if (r.status) { closeModal(); refreshRules(type); if (type !== 'port_proto') loadDeployHint(); }
+    });
+  }
+
+  function showRuleTemplates() {
+    api('GetRuleTemplates', {}, function (r) {
+      if (!r.status) return toast(r.msg || '加载模板失败', true);
+      var tpls = r.data || [];
+      var h = '<h4>规则模板包</h4><p class="muted">选择常见 CMS/框架的加固规则包，一键添加（已存在的规则自动跳过，不会覆盖现有规则）。</p>';
+      if (!tpls.length) h += '<div class="empty">暂无模板</div>';
+      tpls.forEach(function (t) {
+        h += '<div class="ch-row"><div class="ch-main"><b>' + esc(t.name) + '</b> <span class="tag info">' + t.count + ' 条</span>' +
+          '<div class="muted">' + esc(t.desc || '') + '</div>' +
+          '<div class="muted">' + (t.rules || []).map(function (x) {
+            return esc(x.name) + '(' + esc(x.mode === 'block' ? '拦截' : '仅记录') + ')';
+          }).join('、') + '</div></div>' +
+          '<button class="btn sm primary" onclick="BFW.applyTemplate(\'' + jsq(t.id) + '\')">应用模板</button></div>';
+      });
+      h += '<p><button class="btn" onclick="BFW.closeModal()">关闭</button></p>';
+      openModal(h);
+    });
+  }
+  function applyTemplate(id) {
+    if (!confirm('应用该模板会新增模板中的规则并重新下发已开启防护的站点，确认继续？')) return;
+    api('ApplyRuleTemplate', { template_id: id }, function (r) {
+      toast(r.msg || (r.status ? '已应用' : '应用失败'), !r.status);
+      if (r.status) { closeModal(); loadRules($('#pr-type').val(), '#pr-table'); loadDeployHint(); }
     });
   }
   $('#pr-type').change(function () {
@@ -504,7 +587,8 @@ var BFW = (function () {
 
   function showRuleTest() {
     openModal('<h4>规则测试</h4>' +
-      '<p class="muted">输入一个真实 URL / UA，检查当前规则库是否会命中（仅做本地匹配，不会下发）。</p>' +
+      '<p class="muted">输入一个真实 URL / UA / IP，检查当前规则库是否会命中（仅做本地匹配，不会下发）。</p>' +
+      '<label>来源 IP（可选，用于测试 IP 黑白名单/网段）</label><input id="rt-ip" placeholder="203.0.113.7">' +
       '<label>URI</label><input id="rt-uri" placeholder="/product/list?page=1">' +
       '<label>User-Agent</label><input id="rt-ua" placeholder="Mozilla/5.0 ...">' +
       '<label>Referer</label><input id="rt-ref" placeholder="https://example.com">' +
@@ -514,7 +598,8 @@ var BFW = (function () {
   }
   function runRuleTest() {
     var uri = $('#rt-uri').val() || '/', ua = $('#rt-ua').val() || '', ref = $('#rt-ref').val() || '';
-    api('TestRule', { uri: uri, ua: ua, referer: ref }, function (r) {
+    var ip = $.trim($('#rt-ip').val() || '');
+    api('TestRule', { ip: ip, uri: uri, ua: ua, referer: ref }, function (r) {
       if (!r.status) { $('#rt-out').text(r.msg || '测试失败'); return; }
       var hits = r.data.hits || [];
       if (r.data.whitelisted) {
@@ -528,10 +613,12 @@ var BFW = (function () {
         return;
       }
       var h = '<b>命中 ' + hits.length + ' 条规则：</b><div class="table-wrap" style="margin-top:6px">' +
-        '<table><tr><th>类型</th><th>规则</th><th>级别</th><th>动作</th></tr>';
+        '<table><tr><th>类型</th><th>规则</th><th>匹配内容</th><th>级别</th><th>动作</th></tr>';
       hits.forEach(function (x) {
         h += '<tr><td>' + (RULE_NAMES[x.rule_type] || x.rule_type) + '</td><td>' + esc(x.rule) +
-          '</td><td><span class="tag ' + esc(x.level) + '">' + esc(x.level) + '</span></td><td>' +
+          '<div class="muted"><code>' + esc(x.pattern || '') + '</code></div></td>' +
+          '<td style="max-width:240px" class="muted">' + esc(String(x.payload || '').slice(0, 120)) + '</td>' +
+          '<td><span class="tag ' + esc(x.level) + '">' + esc(x.level) + '</span></td><td>' +
           (x.mode === 'block' ? '拦截' : '仅记录') + '</td></tr>';
       });
       $('#rt-out').html(h + '</table></div>');
@@ -635,7 +722,8 @@ var BFW = (function () {
         '<td>' + (r.hits || 0) + ' / ' + (r.fp || 0) + '</td>' +
         '<td>' + esc(r.source || 'manual') + '</td>' +
         '<td><span class="switch ' + (r.on ? 'on' : '') + '" onclick="BFW.toggleRule(\'' + t + '\',\'' + jsq(r.id) + '\',' + (!r.on) + ')"><i></i></span></td>' +
-        '<td><button class="btn sm err" onclick="BFW.delRule(\'' + t + '\',\'' + jsq(r.id) + '\')">删除</button></td></tr>';
+        '<td><button class="btn sm" onclick="BFW.editRule(\'' + t + '\',\'' + jsq(r.id) + '\')">编辑</button>' +
+        '<button class="btn sm err" onclick="BFW.delRule(\'' + t + '\',\'' + jsq(r.id) + '\')">删除</button></td></tr>';
     });
     var maxPage = Math.max(1, Math.ceil(IPS.total / IPS.limit));
     h += '</table><div class="pager">共 ' + IPS.total + ' 条';
@@ -755,6 +843,7 @@ var BFW = (function () {
   function loadRegion() {
     api('GetRules', { rule_type: 'ip_region' }, function (r) {
       var rows = (r && r.data) || [];
+      REGION_ROWS = rows;
       $('#rg-stat').text('已配置 ' + rows.length + ' 条地区规则');
       if (!rows.length) { $('#rg-table').html('<div class="empty">暂无地区规则</div>'); return; }
       var h = '<table><tr><th>地区代码</th><th>动作</th><th>状态</th><th>操作</th></tr>';
@@ -762,7 +851,8 @@ var BFW = (function () {
         h += '<tr><td><b>' + esc(x.pattern) + '</b></td><td>' + (x.mode === 'block' ? '拦截（当前仅记录）' : '仅记录') +
           '</td><td><span class="switch ' + (x.on ? 'on' : '') + '" onclick="BFW.toggleRule(\'ip_region\',\'' +
           jsq(x.id) + '\',' + (!x.on) + ')"><i></i></span></td>' +
-          '<td><button class="btn sm err" onclick="BFW.delRule(\'ip_region\',\'' + jsq(x.id) + '\')">删除</button></td></tr>';
+          '<td><button class="btn sm" onclick="BFW.editRule(\'ip_region\',\'' + jsq(x.id) + '\')">编辑</button>' +
+          '<button class="btn sm err" onclick="BFW.delRule(\'ip_region\',\'' + jsq(x.id) + '\')">删除</button></td></tr>';
       });
       $('#rg-table').html(h + '</table>');
     });
@@ -949,12 +1039,33 @@ var BFW = (function () {
   }
 
   /* ---------- 日志 ---------- */
+  var LOG_SITES_LOADED = false, LOG_SITE_PENDING = '';
+  function loadLogSites() {
+    if (LOG_SITES_LOADED) return;
+    api('GetLogSites', { days: 90 }, function (r) {
+      if (!r.status) return;
+      LOG_SITES_LOADED = true;
+      var rows = r.data || [], cur = LOG_SITE_PENDING || $('#lg-site').val();
+      var opts = ['<option value="">全部站点</option>'];
+      rows.forEach(function (x) {
+        opts.push('<option value="' + esc(x.site) + '">' + esc(x.site) + '（' + x.count + '）</option>');
+      });
+      $('#lg-site').html(opts.join(''));
+      if (cur) $('#lg-site').val(cur);
+      if (LOG_SITE_PENDING) {
+        LOG_SITE_PENDING = '';
+        loadLogs(1);
+      }
+    });
+  }
   function logFilter() {
     var f = {
       rule_type: $('#lg-type').val() || '',
       level: $('#lg-level').val() || '',
       keyword: $.trim($('#lg-kw').val() || ''),
-      ip: $.trim($('#lg-ip').val() || '')
+      ip: $.trim($('#lg-ip').val() || ''),
+      site: $('#lg-site').val() || '',
+      act: $('#lg-action').val() || ''
     };
     var s = $('#lg-start').val(), e = $('#lg-end').val();
     if (s) f.start = Math.floor(new Date(s).getTime() / 1000);
@@ -962,6 +1073,7 @@ var BFW = (function () {
     return f;
   }
   function loadLogs(page) {
+    loadLogSites();
     PAGE.page = page || 1;
     PAGE.limit = +($('#lg-size').val() || 20);
     var f = logFilter();
@@ -1005,12 +1117,14 @@ var BFW = (function () {
   }
   function resetLogFilter() {
     $('#lg-type').val(''); $('#lg-level').val(''); $('#lg-kw').val(''); $('#lg-ip').val('');
+    $('#lg-site').val(''); $('#lg-action').val('');
     $('#lg-start').val(''); $('#lg-end').val('');
     loadLogs(1);
   }
   function showLogDetail(id) {
     var x = null;
-    (PAGE.rows || []).forEach(function (r) { if (r.id === id) x = r; });
+    var all = (PAGE.rows || []).concat(RECENT_ROWS || []);
+    all.forEach(function (r) { if (r.id === id) x = r; });
     if (!x) return toast('记录已失效，请刷新列表', true);
     var kv = function (k, v) { return '<div class="k">' + k + '</div><div>' + v + '</div>'; };
     var html = '<div class="kv">' +
@@ -1178,16 +1292,45 @@ var BFW = (function () {
         card('Top 攻击 IP', '<span class="v">' + (d.top_ips || []).length + '</span>', '展示前 10'));
       $('#st-trend').html((d.trend || []).length ? trendSvg(d.trend) : '<div class="empty">暂无数据</div>');
       $('#st-types').html((d.types || []).length ? typesSvg(d.types, sumTypes) : '<div class="empty">暂无数据</div>');
-      if (!(d.top_ips || []).length) { $('#st-ips').html('<div class="empty">暂无数据</div>'); return; }
-      var ip = '<table><tr><th>IP</th><th>攻击次数</th><th>占比</th><th>操作</th></tr>';
-      var topSum = 0;
-      d.top_ips.forEach(function (x) { topSum += x.c; });
-      d.top_ips.forEach(function (x) {
-        var pct = d.total ? (x.c * 100 / d.total).toFixed(1) : '0';
-        ip += '<tr><td>' + esc(x.ip) + '</td><td>' + x.c + '</td><td class="muted">' + pct + '%</td>' +
-          '<td><button class="btn sm err" onclick="BFW.blockIp(\'' + jsq(x.ip) + '\')">封禁</button></td></tr>';
-      });
-      $('#st-ips').html(ip + '</table>');
+      if (!(d.top_ips || []).length) {
+        $('#st-ips').html('<div class="empty">暂无数据</div>');
+      } else {
+        var ip = '<table><tr><th>IP</th><th>攻击次数</th><th>占比</th><th>操作</th></tr>';
+        d.top_ips.forEach(function (x) {
+          var pct = d.total ? (x.c * 100 / d.total).toFixed(1) : '0';
+          ip += '<tr><td>' + esc(x.ip) + '</td><td>' + x.c + '</td><td class="muted">' + pct + '%</td>' +
+            '<td><button class="btn sm err" onclick="BFW.blockIp(\'' + jsq(x.ip) + '\')">封禁</button></td></tr>';
+        });
+        $('#st-ips').html(ip + '</table>');
+      }
+      if (!(d.top_sites || []).length) {
+        $('#st-sites').html('<div class="empty">暂无站点维度数据（采集宝塔分站日志后按站点统计）</div>');
+      } else {
+        var sh = '<table><tr><th>站点</th><th>攻击次数</th><th>占比</th><th>操作</th></tr>';
+        d.top_sites.forEach(function (x) {
+          var pct = d.total ? (x.c * 100 / d.total).toFixed(1) : '0';
+          sh += '<tr><td>' + esc(x.site) + '</td><td>' + x.c + '</td><td class="muted">' + pct + '%</td>' +
+            '<td><button class="btn sm plain" onclick="BFW.showSiteLogs(\'' + jsq(x.site) + '\')">查看日志</button></td></tr>';
+        });
+        $('#st-sites').html(sh + '</table>');
+      }
+    });
+  }
+  function showSiteLogs(site) {
+    LOG_SITE_PENDING = site;
+    go('p-logs');
+    if (LOG_SITES_LOADED) {
+      LOG_SITE_PENDING = '';
+      $('#lg-site').val(site);
+      loadLogs(1);
+    }
+  }
+  function exportReportHtml() {
+    api('ExportReportHtml', { days: $('#st-days').val() }, function (r) {
+      if (!r.status) return toast(r.msg || '生成失败', true);
+      var d = r.data || {};
+      if (d.content && downloadText(d.filename, d.content, d.mime)) toast('HTML 报告已导出');
+      else toast('报告已生成: ' + (d.path || ''));
     });
   }
 
@@ -1283,11 +1426,14 @@ var BFW = (function () {
       var h = '<p class="muted">近' + (ev.window_days || 7) + '天全局误报率: <b style="color:' +
         (ev.fp_rate > 0.15 ? '#e54545' : '#20a53a') + '">' + (ev.fp_rate * 100).toFixed(2) + '%</b>' +
         '（阈值 15%，样本 ' + ev.all_total + ' 条），按滚动窗口统计</p>' +
-        '<div class="table-wrap"><table><tr><th>规则</th><th>类型</th><th>命中</th><th>误报率</th><th>状态</th></tr>';
+        '<div class="table-wrap"><table><tr><th>规则</th><th>类型</th><th>命中</th><th>误报率</th><th>状态</th><th>操作</th></tr>';
       (ev.rules || []).slice(0, 15).forEach(function (x) {
         h += '<tr><td>' + esc(x.name) + '</td><td>' + (RULE_NAMES[x.type] || x.type) + '</td><td>' + x.hits + '</td>' +
           '<td>' + (x.fp_rate * 100).toFixed(1) + '%' + (x.fp_rate > 0.15 ? ' <span class="tag warn">自动降级</span>' : '') + '</td>' +
-          '<td>' + (x.on ? '启用' : '休眠') + '/' + (x.mode === 'block' ? '拦截' : '记录') + '</td></tr>';
+          '<td>' + (x.on ? '启用' : '休眠') + '/' + (x.mode === 'block' ? '拦截' : '记录') + '</td>' +
+          '<td>' + (x.mode !== 'block' && x.on
+            ? '<button class="btn sm" onclick="BFW.restoreRuleMode(\'' + jsq(x.type) + '\',\'' + jsq(x.id) + '\')">恢复拦截</button>'
+            : '—') + '</td></tr>';
       });
       $('#ai-eval').html(h + '</table></div>');
     });
@@ -1339,6 +1485,13 @@ var BFW = (function () {
   function approve(pat, ok) {
     api('ApprovePending', { pattern: pat, approve: ok }, function (r) {
       toast(r.msg || (r.status ? '已处理' : '处理失败'), !r.status);
+      if (r.status) loadAi();
+    });
+  }
+  function restoreRuleMode(type, id) {
+    if (!confirm('将该规则恢复为「拦截」模式并重新下发？')) return;
+    api('UpdateRule', { rule_type: type, id: id, mode: 'block' }, function (r) {
+      toast(r.msg || (r.status ? '已恢复拦截' : '操作失败'), !r.status);
       if (r.status) loadAi();
     });
   }
@@ -1447,9 +1600,10 @@ var BFW = (function () {
       if (r.status) loadBackups();
     });
   }
-  var CH_TYPE_NAME = { webhook: 'Webhook', dingtalk: '钉钉机器人', wecom: '企业微信', mail: '邮件' };
+  var CH_TYPE_NAME = { webhook: 'Webhook', dingtalk: '钉钉机器人', wecom: '企业微信', mail: '邮件', feishu: '飞书机器人', bark: 'Bark(iOS)' };
   var EV_NAME = { attack: '攻击', malware: '木马', rollback: '规则回滚', digest: '防护摘要' };
   var ALERT_CH = [];
+  var ALERT_HIST = { page: 1, total: 0 };
 
   function shortTarget(v) {
     v = String(v || '');
@@ -1461,6 +1615,8 @@ var BFW = (function () {
   function detectKind(v) {
     if (/qyapi\.weixin\.qq\.com/i.test(v)) return 'wecom';
     if (/oapi\.dingtalk\.com/i.test(v)) return 'dingtalk';
+    if (/open\.feishu\.cn|open\.larksuite\.com/i.test(v)) return 'feishu';
+    if (/api\.day\.app/i.test(v)) return 'bark';
     if (/^https?:\/\//i.test(v)) return 'webhook';
     if (v.indexOf('@') > 0) return 'mail';
     return '';
@@ -1481,7 +1637,8 @@ var BFW = (function () {
         h += '<div class="quick-add">' +
           '<input id="qa-url" placeholder="粘贴企业微信/钉钉机器人 Webhook 地址（或收件邮箱）">' +
           '<select id="qa-type"><option value="">自动识别</option><option value="wecom">企业微信</option>' +
-          '<option value="dingtalk">钉钉</option><option value="webhook">通用 Webhook</option>' +
+          '<option value="dingtalk">钉钉</option><option value="feishu">飞书</option><option value="bark">Bark</option>' +
+          '<option value="webhook">通用 Webhook</option>' +
           '<option value="mail">邮件</option></select>' +
           '<button class="btn primary" onclick="BFW.quickAddChannel()">添加通道</button>' +
           '</div>' +
@@ -1588,6 +1745,7 @@ var BFW = (function () {
         '<label>粘贴机器人地址</label><input id="qa-url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">' +
         '<label>类型</label><select id="qa-type"><option value="">自动识别</option>' +
         '<option value="wecom">企业微信</option><option value="dingtalk">钉钉</option>' +
+        '<option value="feishu">飞书</option><option value="bark">Bark</option>' +
         '<option value="webhook">通用 Webhook</option><option value="mail">邮件</option></select>' +
         '<p><button class="btn primary" onclick="BFW.quickAddChannel()">添加通道</button> ' +
         '<button class="btn" onclick="BFW.closeModal()">取消</button></p>');
@@ -1653,7 +1811,7 @@ var BFW = (function () {
     var lv = ch.min_level || '';
     var h = '<h4>' + (isEdit ? '编辑通道' : '添加通道') + '</h4>' +
       '<label>类型</label><select id="ch-type" onchange="BFW.chTypeChange()">' +
-      ['webhook', 'wecom', 'dingtalk', 'mail'].map(function (k) {
+      ['webhook', 'wecom', 'dingtalk', 'feishu', 'bark', 'mail'].map(function (k) {
         return '<option value="' + k + '"' + (t === k ? ' selected' : '') + '>' + CH_TYPE_NAME[k] + '</option>';
       }).join('') + '</select>' +
       '<label>名称（可选）</label><input id="ch-name" value="' + esc(ch.name || '') + '" placeholder="如: 运维群">' +
@@ -1759,9 +1917,11 @@ var BFW = (function () {
     api('TestAlert', {}, function (r) { toast(r.msg || (r.status ? '测试已发送' : '发送失败'), !r.status); });
   }
   function loadAlertHistory(page) {
-    api('GetAlertHistory', { page: page || 1 }, function (r) {
+    ALERT_HIST.page = page || 1;
+    api('GetAlertHistory', { page: ALERT_HIST.page, limit: 20 }, function (r) {
       if (!r.status) return;
       var rows = (r.data && r.data.rows) || [];
+      ALERT_HIST.total = (r.data && r.data.total) || 0;
       if (!rows.length) { $('#alert-history').html('<div class="empty">暂无告警记录</div>'); return; }
       var h = '<table><tr><th>时间</th><th>通道</th><th>级别</th><th>标题</th><th>结果</th></tr>';
       rows.forEach(function (x) {
@@ -1771,7 +1931,9 @@ var BFW = (function () {
           '</div></td><td>' + (x.ok ? '<span class="tag ok">成功</span>' : '<span class="tag high">失败</span>') +
           '</td></tr>';
       });
-      $('#alert-history').html(h + '</table>');
+      h += '</table><div class="pager">' + pagerHtml(ALERT_HIST.page,
+        Math.ceil(ALERT_HIST.total / 20), 'BFW.alertHistPage', ALERT_HIST.total) + '</div>';
+      $('#alert-history').html(h);
     });
   }
   /* ---------- 状态/威慑推送(Webhook) ---------- */
@@ -2016,12 +2178,142 @@ var BFW = (function () {
         (p.skipped_count ? '<div class="hint warn">' + p.skipped_count + ' 条未下发：' +
           (p.skipped || []).slice(0, 8).map(function (x) { return esc(x.pattern) + '(' + esc(x.reason) + ')'; }).join('、') +
           '</div>' : ''));
+      loadWafHistory();
+    });
+  }
+  function loadWafHistory() {
+    api('GetWafHistory', {}, function (r) {
+      if (!r.status) { $('#waf-history').html('<div class="empty">加载失败: ' + esc(r.msg || '') + '</div>'); return; }
+      var rows = r.data || [];
+      if (!rows.length) { $('#waf-history').html('<div class="empty">暂无历史快照（成功下发后自动保存）</div>'); return; }
+      var h = '<table><tr><th>版本 ID</th><th>时间</th><th>触发</th><th>文件数</th><th>操作</th></tr>';
+      rows.forEach(function (x) {
+        h += '<tr><td><code>' + esc(x.id) + '</code></td><td>' + esc(x.time_str || fmtTime(x.ts)) +
+          '</td><td>' + esc(x.tag || '-') + '</td><td>' + (x.files || 0) + '</td>' +
+          '<td><button class="btn sm warn" onclick="BFW.rollbackWafHistory(\'' + jsq(x.id) + '\')">回滚到此版本</button></td></tr>';
+      });
+      $('#waf-history').html(h + '</table>');
+    });
+  }
+  function rollbackWafHistory(id) {
+    if (!confirm('回滚 WAF 生成配置到历史版本 ' + id + '？回滚前会自动校验，失败将恢复当前状态。')) return;
+    api('RollbackWafHistory', { id: id }, function (r) {
+      toast(r.msg || (r.status ? '已回滚' : '回滚失败'), !r.status);
+      if (r.status) { loadWafStatus(); loadStatusBar(); }
     });
   }
   function deployGlobal() {
     api('DeployGlobal', {}, function (r) {
       toast(r.msg || (r.status ? '已下发' : '下发失败'), !r.status);
       loadWafStatus(); loadStatusBar();
+    });
+  }
+
+  /* ---------- 系统设置 / FIM / 计划任务状态 ---------- */
+  function toggleSwitch(id) {
+    var el = $('#' + id);
+    if (el.hasClass('on')) el.removeClass('on'); else el.addClass('on');
+  }
+  function loadCronStatus() {
+    api('GetCronStatus', {}, function (r) {
+      if (!r.status) { $('#cron-box').html('<div class="empty">加载失败</div>'); return; }
+      var st = (r.data || {}).status || {};
+      var tail = (r.data || {}).log_tail || '';
+      var kv = function (k, v) { return '<div class="k">' + k + '</div><div>' + v + '</div>'; };
+      var h = '<div class="kv">' +
+        kv('最近运行', st.last_run_str ? esc(st.last_run_str) : '尚未运行（计划任务每 10 分钟执行）') +
+        kv('日志分析', st.last_run_str ? ('处理 ' + (st.analyze_lines || 0) + ' 行，检出 ' + (st.analyze_attacks || 0) + ' 次' +
+          (st.analyze_skip ? '（跳过: ' + esc(st.analyze_skip) + '）' : '')) : '-') +
+        kv('自学习', st.last_run_str ? ('生成 ' + (st.generated || 0) + ' 条' + (st.rollback ? '，已自动回滚' : '')) : '-') +
+        kv('定时查杀', st.last_run_str ? (st.scan_skip ? ('跳过: ' + esc(st.scan_skip)) : ('检出 ' + esc(st.scan_threats))) : '-') +
+        kv('到期解封', st.last_run_str ? (st.expired || 0) + ' 条' : '-') +
+        kv('FIM 新增', st.last_run_str ? (st.fim_new || 0) + ' 个文件' : '-') +
+        '</div>' +
+        (tail ? '<div class="sec">cron.log 最近输出</div><pre class="code" style="max-height:150px">' + esc(tail) + '</pre>' : '');
+      $('#cron-box').html(h);
+    });
+  }
+  function loadSettingsPage() {
+    api('GetSettings', {}, function (r) {
+      if (!r.status) return;
+      var s = r.data || {};
+      $('#set-log-days').val(s.log_keep_days || 90);
+      $('#set-block-return').val(String(s.block_return || 403));
+      $('#set-fp-rate').val(s.fp_rate_limit != null ? s.fp_rate_limit : 0.15);
+      $('#set-audit').prop('checked', s.audit !== false);
+      $('#set-weekly').prop('checked', !!((s.weekly_report || {}).enable));
+      var lg = s.login_guard || {};
+      setOn($('#lg-enable'), 'on', !!lg.enable);
+      $('#lg-paths').val((lg.paths || []).join('\n'));
+      $('#lg-threshold').val(lg.threshold || 10);
+      $('#lg-window').val(lg.window || 600);
+      $('#lg-ban').val(lg.ban || 3600);
+      var fm = s.fim || {};
+      setOn($('#fim-enable'), 'on', !!fm.enable);
+      $('#fim-interval').val(fm.interval || 3600);
+    });
+    loadCronStatus();
+    loadFim(1);
+  }
+  function saveSysSettings() {
+    var paths = ($('#lg-paths').val() || '').split('\n').map(function (x) { return $.trim(x); })
+      .filter(function (x) { return x; });
+    var payload = {
+      log_keep_days: +($('#set-log-days').val() || 90),
+      block_return: +($('#set-block-return').val() || 403),
+      fp_rate_limit: +($('#set-fp-rate').val() || 0.15),
+      audit: $('#set-audit').prop('checked'),
+      login_guard: {
+        enable: $('#lg-enable').hasClass('on'), paths: paths,
+        threshold: +($('#lg-threshold').val() || 10),
+        window: +($('#lg-window').val() || 600),
+        ban: +($('#lg-ban').val() || 3600)
+      },
+      fim: { enable: $('#fim-enable').hasClass('on'), interval: +($('#fim-interval').val() || 3600) },
+      weekly_report: { enable: $('#set-weekly').prop('checked') }
+    };
+    api('SaveSettings', { settings: JSON.stringify(payload) }, function (r) {
+      toast(r.msg || (r.status ? '设置已保存' : '保存失败'), !r.status);
+      if (r.status) { loadSettingsPage(); loadStatusBar(); }
+    });
+  }
+  function scanFim() {
+    toast('正在比对文件完整性，请稍候…');
+    api('ScanFim', {}, function (r) {
+      toast(r.msg || (r.status ? '完成' : '失败'), !r.status);
+      if (r.status) { loadFim(1); loadStatusBar(); }
+    });
+  }
+  function resetFim() {
+    if (!confirm('重置 FIM 基线？当前文件将作为新的对比基准，历史差异事件保留。')) return;
+    api('ResetFimIndex', {}, function (r) { toast(r.msg || '基线已重置', !r.status); });
+  }
+  function clearFim() {
+    if (!confirm('清空全部 FIM 事件？')) return;
+    api('ClearFimEvents', {}, function (r) { toast(r.msg || '已清空', !r.status); if (r.status) loadFim(1); });
+  }
+  function loadFim(page) {
+    api('GetFimEvents', {
+      page: page || 1, limit: 30,
+      keyword: $.trim($('#fim-kw').val() || ''), event: $('#fim-event').val() || ''
+    }, function (r) {
+      if (!r.status) return;
+      var d = r.data || {}, rows = d.rows || [], st = d.state || {};
+      $('#fim-state').text('状态：' + (st.enable ? '已启用' : '未启用') +
+        (st.last_run ? ' · 最近扫描 ' + fmtTime(st.last_run) + ' · 监控 ' + (st.files || 0) + ' 个脚本文件' +
+          '（新增 ' + (st.new || 0) + ' / 修改 ' + (st.modified || 0) + ' / 删除 ' + (st.deleted || 0) + '）' : ' · 尚未扫描'));
+      if (!rows.length) { $('#fim-table').html('<div class="empty">暂无 FIM 事件</div>'); return; }
+      var evName = { 'new': '新增', 'modified': '修改', 'deleted': '删除' };
+      var h = '<table><tr><th>时间</th><th>事件</th><th>站点</th><th>路径</th></tr>';
+      rows.forEach(function (x) {
+        var cls = x.event === 'new' ? 'high' : (x.event === 'modified' ? 'warn' : 'gray');
+        h += '<tr><td style="white-space:nowrap">' + esc(x.time_str || fmtTime(x.ts)) +
+          '</td><td><span class="tag ' + cls + '">' + (evName[x.event] || x.event) + '</span></td>' +
+          '<td>' + esc(x.site) + '</td><td><code>' + esc(x.path) + '</code></td></tr>';
+      });
+      h += '</table><div class="pager">' + pagerHtml(d.page || 1, Math.ceil((d.total || 0) / (d.limit || 30)),
+        'BFW.fimPage', d.total) + '</div>';
+      $('#fim-table').html(h);
     });
   }
 
@@ -2101,11 +2393,14 @@ var BFW = (function () {
       var d = r.data;
       if (d.running) {
         _scanStarted = true; _scanWait = 0;
+        var pct = d.total ? Math.min(100, Math.round((d.done || 0) * 100 / d.total)) : 0;
         $('#av-progress').html('<div class="hint" style="margin-bottom:10px"><span class="loading"></span>' +
           '<b>扫描中（' + (d.type === 'full' ? '全量' : '增量') + '）</b> 已检查 ' + d.done +
-          ' 个文件，检出 ' + d.found + ' 个' +
+          (d.total ? ' / 共 ' + d.total + '（' + pct + '%）' : '') +
+          '，检出 ' + d.found + ' 个' +
+          (d.total ? '<div class="bar"><i style="width:' + pct + '%"></i></div>' : '') +
           '<div class="muted" style="margin-top:4px">当前: ' + esc(d.current || '') + '</div>' +
-          '<div class="muted">扫描总文件数需遍历后确定，此处只显示进度计数；可随时点击"停止"。</div></div>');
+          '<div class="muted">' + (d.total ? '可随时点击"停止"。' : '总文件数在遍历后确定；可随时点击"停止"。') + '</div></div>');
       } else if (!d.type && !d.done) {
         $('#av-progress').html('<div class="muted">尚未扫描。点击右上角「快速扫描」或「全量扫描」开始' +
           '（默认扫描网站目录，可在「查杀设置」调整范围）。</div>');
@@ -2224,22 +2519,57 @@ var BFW = (function () {
   function showSigs() {
     api('GetSignatures', {}, function (r) {
       var s = r.data, sigs = s.signatures || [];
+      var custom = sigs.filter(function (x) { return x.group === 'custom'; });
+      var hashes = s.hash_blacklist || [];
       var h = '<h4>病毒特征库 v' + esc(s.version) + '</h4><p class="muted">内置+自定义共 ' + sigs.length +
         ' 条特征' + (s.invalid && s.invalid.length ? '，无效: ' + s.invalid.join(',') : '') + '</p>' +
-        '<table><tr><th>ID</th><th>名称</th><th>分组</th><th>分值</th></tr>';
-      sigs.slice(0, 40).forEach(function (x) {
+        '<div style="max-height:180px;overflow:auto"><table><tr><th>ID</th><th>名称</th><th>分组</th><th>分值</th></tr>';
+      sigs.slice(0, 60).forEach(function (x) {
         h += '<tr><td>' + esc(x.id) + '</td><td>' + esc(x.name) + '</td><td>' + esc(x.group) + '</td><td>' + x.score + '</td></tr>';
       });
-      h += '</table><label>自定义特征(JSON数组, 字段: id/name/pattern/score)，保存后覆盖自定义库</label>' +
-        '<textarea id="sig-data" rows="6" style="width:100%" placeholder=\'[{"name":"自定义后门","pattern":"evil_function\\\\s*\\\\(","score":60}]\'></textarea>' +
-        '<p><button class="btn primary" onclick="BFW.saveSigs()">保存自定义特征</button> <button class="btn" onclick="BFW.closeModal()">关闭</button></p>';
+      h += '</table></div>' +
+        '<label>自定义特征（JSON 数组，字段: id/name/pattern/score；已预填当前自定义库，保存会覆盖自定义库）</label>' +
+        '<textarea id="sig-data" rows="5" style="width:100%" placeholder=\'[{"name":"自定义后门","pattern":"evil_function\\\\s*\\\\(","score":60}]\'>' +
+        esc(custom.length ? JSON.stringify(custom.map(function (x) {
+          return { id: x.id, name: x.name, pattern: x.pattern, score: x.score, desc: x.desc || '' };
+        }), null, 2) : '') + '</textarea>' +
+        '<p><button class="btn primary" onclick="BFW.saveSigs()">保存自定义特征</button></p>' +
+        '<div class="sec">MD5 黑名单（已知样本哈希，命中直接判定 100 分）</div>' +
+        '<div class="toolbar"><input id="hash-md5" placeholder="32 位 MD5" style="width:300px">' +
+        '<input id="hash-name" placeholder="样本名称（可选）" style="width:180px">' +
+        '<button class="btn sm primary" onclick="BFW.addHash()">添加</button></div>';
+      if (hashes.length) {
+        h += '<div style="max-height:130px;overflow:auto"><table><tr><th>MD5</th><th>名称</th><th>操作</th></tr>';
+        hashes.forEach(function (x) {
+          h += '<tr><td><code>' + esc(x.md5) + '</code></td><td>' + esc(x.name || '') + '</td>' +
+            '<td><button class="btn sm err" onclick="BFW.delHash(\'' + jsq(x.md5) + '\')">移除</button></td></tr>';
+        });
+        h += '</table></div>';
+      } else {
+        h += '<div class="muted">暂无 MD5 黑名单条目</div>';
+      }
+      h += '<p><button class="btn" onclick="BFW.closeModal()">关闭</button></p>';
       openModal(h);
     });
   }
   function saveSigs() {
     var v = $.trim($('#sig-data').val());
-    if (!v) return toast('请输入JSON数组');
-    api('SaveSignatures', { data: v }, function (r) { toast(r.msg); if (r.status) closeModal(); });
+    if (!v) v = '[]';
+    api('SaveSignatures', { data: v }, function (r) { toast(r.msg || (r.status ? '已保存' : '保存失败'), !r.status); if (r.status) closeModal(); });
+  }
+  function addHash() {
+    var md5 = $.trim($('#hash-md5').val() || ''), name = $.trim($('#hash-name').val() || '');
+    if (!/^[a-fA-F0-9]{32}$/.test(md5)) return toast('请输入 32 位十六进制 MD5', true);
+    api('AddHashBlacklist', { md5: md5, name: name }, function (r) {
+      toast(r.msg || (r.status ? '已添加' : '添加失败'), !r.status);
+      if (r.status) showSigs();
+    });
+  }
+  function delHash(md5) {
+    api('DelHashBlacklist', { md5: md5 }, function (r) {
+      toast(r.msg || (r.status ? '已移除' : '操作失败'), !r.status);
+      if (r.status) showSigs();
+    });
   }
   function showWhite() {
     api('GetWhitelist', {}, function (r) {
@@ -2247,10 +2577,10 @@ var BFW = (function () {
       var h = '<h4>扫描白名单</h4><p class="muted">按文件MD5或目录前缀跳过检测，用于排除误报</p>' +
         '<table><tr><th>类型</th><th>值</th><th>操作</th></tr>';
       (w.md5 || []).forEach(function (x) {
-        h += '<tr><td>MD5</td><td><code>' + esc(x) + '</code></td><td><button class="btn sm err" onclick="BFW.delWhite(\'md5\',\'' + esc(x) + '\')">移除</button></td></tr>';
+        h += '<tr><td>MD5</td><td><code>' + esc(x) + '</code></td><td><button class="btn sm err" onclick="BFW.delWhite(\'md5\',\'' + jsq(x) + '\')">移除</button></td></tr>';
       });
       (w.paths || []).forEach(function (x) {
-        h += '<tr><td>目录</td><td><code>' + esc(x) + '</code></td><td><button class="btn sm err" onclick="BFW.delWhite(\'path\',\'' + esc(x) + '\')">移除</button></td></tr>';
+        h += '<tr><td>目录</td><td><code>' + esc(x) + '</code></td><td><button class="btn sm err" onclick="BFW.delWhite(\'path\',\'' + jsq(x) + '\')">移除</button></td></tr>';
       });
       h += '</table><label>新增MD5或目录前缀</label><input id="wh-val">' +
         '<label>类型</label><select id="wh-type"><option value="md5">文件MD5</option><option value="path">目录前缀</option></select>' +
@@ -2282,6 +2612,8 @@ var BFW = (function () {
     showSitePreview: showSitePreview, previewTab: previewTab, loadDeployReport: loadDeployReport,
     /* 规则 */
     loadRules: loadRules, addRule: addRule, loadDeployHint: loadDeployHint,
+    editRule: editRule, doEditRule: doEditRule,
+    showRuleTemplates: showRuleTemplates, applyTemplate: applyTemplate,
     showRuleTest: showRuleTest, runRuleTest: runRuleTest,
     /* IP 名单 */
     loadIps: loadIps, addIp: addIp, exportIps: exportIps, delSelectedIps: delSelectedIps,
@@ -2301,10 +2633,12 @@ var BFW = (function () {
     exportLogs: exportLogs,
     analyzeNow: analyzeNow, clearLogs: clearLogs, loadStats: loadStats,
     exportStats: exportStats, exportStatsPng: exportStatsPng,
+    exportReportHtml: exportReportHtml, showSiteLogs: showSiteLogs,
     /* 告警 */
     loadAlertCfg: loadAlertCfg, saveAlert: saveAlert, alertToggle: alertToggle,
     addChannel: addChannel, chTypeChange: chTypeChange, doAddChannel: doAddChannel,
     delChannel: delChannel, testAlert: testAlert, loadAlertHistory: loadAlertHistory,
+    alertHistPage: function (p) { loadAlertHistory(p); },
     toggleSilence: toggleSilence, switchAlertTab: switchAlertTab,
     quickAddChannel: quickAddChannel, toggleChannel: toggleChannel,
     testChannel: testChannel, editChannel: editChannel,
@@ -2313,6 +2647,7 @@ var BFW = (function () {
     previewPush: previewPush, togglePush: togglePush,
     /* 智能优化 */
     loadAi: loadAi, runAnalysis: runAnalysis, approve: approve, rollbackRules: rollbackRules,
+    restoreRuleMode: restoreRuleMode,
     toggleAutoLearn: toggleAutoLearn, saveAiAuto: saveAiAuto,
     /* 版本与备份 */
     loadBackups: loadBackups, createBackup: createBackup, restore: restore,
@@ -2321,6 +2656,12 @@ var BFW = (function () {
     showImport: showImport, doImport: doImport,
     /* WAF */
     loadWafStatus: loadWafStatus, deployGlobal: deployGlobal,
+    loadWafHistory: loadWafHistory, rollbackWafHistory: rollbackWafHistory,
+    /* 系统设置 / FIM / 计划任务 */
+    loadSettingsPage: loadSettingsPage, saveSysSettings: saveSysSettings,
+    toggleSwitch: toggleSwitch, loadCronStatus: loadCronStatus,
+    scanFim: scanFim, resetFim: resetFim, clearFim: clearFim, loadFim: loadFim,
+    fimPage: function (p) { loadFim(p); },
     /* 权限与审计 */
     loadPerm: loadPerm, loadAudit: loadAudit,
     loadUserRoles: loadUserRoles, uRoleEdit: uRoleEdit, uRoleAdd: uRoleAdd,
@@ -2333,6 +2674,7 @@ var BFW = (function () {
     unmarkScanFp: unmarkScanFp, exportScanReport: exportScanReport,
     clearScanResults: clearScanResults, showScanCfg: showScanCfg, saveScanCfg: saveScanCfg,
     showSigs: showSigs, saveSigs: saveSigs, showWhite: showWhite, addWhite: addWhite, delWhite: delWhite,
+    addHash: addHash, delHash: delHash,
     avPage: function (p) { loadScanResults(p); }
   };
   for (var k in _siteOps) { API[k] = _siteOps[k]; }

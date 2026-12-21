@@ -37,48 +37,78 @@ class AiOptimizer(object):
                     r['eval'] = self.evaluate_rules()
                     r['auto'] = self.auto_tune(r['eval'])
                     r['rollback'] = r['auto'].get('rolled_back', False)
-                    self.log('cycle', json.dumps(r, ensure_ascii=False)[:2000])
+                    # 学习轨迹只落可序列化的精简摘要(旧实现截断完整 JSON 字符串, 导致 JSON 非法)
+                    an = r.get('analyze') or {}
+                    summary = {
+                        'analyze': {'total': an.get('total', 0),
+                                    'strong_attackers': len(an.get('strong_attackers') or [])},
+                        'generated': r.get('generated', 0),
+                        'optimized': r.get('optimized') or {},
+                        'eval': {'fp_rate': (r.get('eval') or {}).get('fp_rate', 0),
+                                 'all_total': (r.get('eval') or {}).get('all_total', 0)},
+                        'auto': r.get('auto') or {},
+                        'rollback': r.get('rollback', False)}
+                    self.log('cycle', json.dumps(summary, ensure_ascii=False))
                     return r
         except IOError:
             return {'skip': 'another cycle running'}
 
     # ================= 1. 特征分析 =================
     def analyze_features(self):
-        """从近期攻击日志提取攻击特征: 高频IP/URI模式/攻击工具/时段"""
+        """从近期攻击日志提取攻击特征: 高频IP/URI模式/攻击工具/时段
+
+        使用 SQL 聚合(按 ip+rule_type 分组)代替拉取 20 万行原始记录到内存, 降低 CPU/内存占用。
+        """
         since = int(time.time()) - 7 * 86400
-        rows = DB.execute(
-            'SELECT ip,uri,ua,rule_type,rule,ts,fp FROM attack_log WHERE ts>=? LIMIT 200000',
-            (since,), fetch='all')
-        if not rows:
+        grp = DB.execute(
+            'SELECT ip, rule_type, COUNT(*) c, SUM(CASE WHEN fp=1 THEN 1 ELSE 0 END) f '
+            'FROM attack_log WHERE ts>=? GROUP BY ip, rule_type', (since,), fetch='all') or []
+        if not grp:
             return {'empty': True}
-        ips = Counter(r['ip'] for r in rows if not r['fp'])
-        uris = Counter(r['uri'] for r in rows if not r['fp'])
-        uas = Counter(r['ua'][:200] for r in rows if not r['fp'])
-        types = Counter(r['rule_type'] for r in rows if not r['fp'])
-        fp_types = Counter(r['rule_type'] for r in rows if r['fp'])
-        # 攻击者画像: 单IP高频且命中多类型 => 强攻击者, 建议封禁
+        total = 0
+        ips = Counter()
+        types = Counter()
+        fp_types = Counter()
         ip_profile = {}
-        for r in rows:
-            p = ip_profile.setdefault(r['ip'], {'hits': 0, 'types': set(), 'fp': 0})
-            p['hits'] += 1
-            p['types'].add(r['rule_type'])
-            if r['fp']:
-                p['fp'] += 1
+        for r in grp:
+            ip = r.get('ip') or ''
+            rt = r.get('rule_type') or ''
+            c = int(r.get('c') or 0)
+            f = int(r.get('f') or 0)
+            total += c
+            if c - f > 0:
+                ips[ip] += c - f
+                types[rt] += c - f
+            if f:
+                fp_types[rt] += f
+            p = ip_profile.setdefault(ip, {'hits': 0, 'types': set(), 'fp': 0})
+            p['hits'] += c
+            p['types'].add(rt)
+            p['fp'] += f
+        # 攻击者画像: 单IP高频且命中多类型 => 强攻击者, 建议封禁
         strong_attackers = [
             {'ip': ip, 'hits': p['hits'], 'types': sorted(p['types']),
              'confidence': round(min(1.0, p['hits'] / 50.0) * (1.0 if p['fp'] == 0 else 0.5), 2)}
             for ip, p in ip_profile.items()
             if p['hits'] >= 10 and len(p['types']) >= 2 and p['fp'] == 0]
         strong_attackers.sort(key=lambda x: -x['hits'])
-        # URI 模式归纳: 去掉具体参数, 找共性路径
+        # URI 模式归纳: 取 Top 2000 具体 URI 后去掉参数, 找共性路径
+        uri_rows = DB.execute(
+            'SELECT uri, COUNT(*) c FROM attack_log WHERE ts>=? AND fp=0 '
+            'GROUP BY uri ORDER BY c DESC LIMIT 2000', (since,), fetch='all') or []
         uri_patterns = Counter()
-        for u, c in uris.items():
+        for r in uri_rows:
+            u = r.get('uri') or ''
             common = re.sub(r'([\?&][^&\s]*)', '?PARAM', u)[:200]
-            uri_patterns[common] += c
+            uri_patterns[common] += int(r.get('c') or 0)
         # 新出现UA特征(工具指纹)
-        tool_ua = [u for u in uas if re.search(
-            r'(sqlmap|nikto|nmap|masscan|gobuster|dirbuster|hydra|wpscan|python|curl|go-http|zgrab)', u, re.I)]
-        return {'total': len(rows), 'top_ips': ips.most_common(15),
+        ua_rows = DB.execute(
+            'SELECT ua, COUNT(*) c FROM attack_log WHERE ts>=? AND fp=0 '
+            'GROUP BY ua ORDER BY c DESC LIMIT 500', (since,), fetch='all') or []
+        tool_ua = [r.get('ua') or '' for r in ua_rows if re.search(
+            r'(sqlmap|nikto|nmap|masscan|gobuster|dirbuster|hydra|wpscan|python|curl|go-http|zgrab)',
+            r.get('ua') or '', re.I)]
+        return {'total': total, 'top_ips': ips.most_common(15),
                 'top_uris': uri_patterns.most_common(20),
                 'types': dict(types), 'fp_types': dict(fp_types),
                 'tool_uas': tool_ua[:20],
@@ -91,7 +121,7 @@ class AiOptimizer(object):
             return 0
         re_ = RuleEngine()
         existing = re_.get_rules()
-        gen, pending, auto_ip = 0, [], 0
+        gen, pending, auto_ip, auto_other = 0, [], 0, 0
         mode = Conf.get('auto_apply', 'confirm')
 
         # 2.1 强攻击者 -> IP黑名单
@@ -126,6 +156,7 @@ class AiOptimizer(object):
                                  level='medium', mode='block',
                                  note='自学习: 近7天高频工具UA', source='auto')
                     gen += 1
+                    auto_other += 1
                 else:
                     pending.append({'type': 'ua', 'name': '自动识别工具:%s' % token,
                                     'pattern': pat, 'reason': '高频工具UA'})
@@ -143,27 +174,32 @@ class AiOptimizer(object):
                                      level='medium', mode='block',
                                      note='自学习: 近7天被探测%d次' % c, source='auto')
                         gen += 1
+                        auto_other += 1
                     else:
                         pending.append({'type': 'path_scan', 'name': '自动拦截:%s文件' % ext,
                                         'pattern': pat, 'reason': '近7天被探测%d次' % c})
         if pending:
             self.save_pending(pending)
-        # 自动封禁的 IP 必须立刻写入 Nginx 名单并 reload, 否则"封了但没生效"
+        # 自动应用的规则必须立刻下发: IP 写名单并 reload, UA/path_scan 重写站点配置
         if auto_ip:
             self._apply_ip_rules_live()
+        if auto_other:
+            self._apply_rules_live()
         return gen
 
     @staticmethod
     def _apply_ip_rules_live():
         try:
             from waf_deploy import WafDeploy
-            from public_base import WebServer
-            wd = WafDeploy()
-            wd.sync_blacklist_map()
-            for web in ('nginx', 'apache'):
-                if WebServer.test_config(web) is False:
-                    continue
-                WebServer.reload(web)
+            WafDeploy().apply_blacklist()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _apply_rules_live():
+        try:
+            from waf_deploy import WafDeploy
+            WafDeploy().deploy_all_sites()
         except Exception:
             pass
 
@@ -209,7 +245,9 @@ class AiOptimizer(object):
                 if hits >= 20 and float(fps) / hits > fp_limit and r.get('mode') == 'block':
                     # 误报率过高: block -> 仅记录, 避免影响正常业务
                     r['mode'] = 'log'
-                    r['note'] = (r.get('note', '') + ' | 自动降级: 误报率%.0f%%' % (fps * 100 / hits))[-200:]
+                    r['downgraded_at'] = int(time.time())
+                    r['note'] = (r.get('note', '') + ' | 自动降级: 误报率%.0f%%' %
+                                 (float(fps) * 100 / hits))[-200:]
                     changed += 1
                 elif hits == 0 and r.get('source') == 'auto' and \
                         int(time.time()) - r.get('ctime', 0) > 30 * 86400:
@@ -237,7 +275,8 @@ class AiOptimizer(object):
                             'hits': hits, 'fp': fps,
                             'fp_rate': round(float(fps) / hits, 3) if hits else 0,
                             'on': r.get('on', True), 'mode': r.get('mode', 'block'),
-                            'source': r.get('source', 'manual')})
+                            'source': r.get('source', 'manual'),
+                            'downgraded': bool(r.get('downgraded_at'))})
         out.sort(key=lambda x: -x['hits'])
         since = int(time.time()) - self.EVAL_WINDOW_DAYS * 86400
         win = DB.execute('SELECT COUNT(*) c, SUM(CASE WHEN fp=1 THEN 1 ELSE 0 END) f '

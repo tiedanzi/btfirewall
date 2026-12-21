@@ -17,3 +17,6 @@ _local_test/**/*.log
 Thumbs.db
 .idea/
 .vscode/
+
+# WorkBuddy 项目数据（非交付代码）
+.workbuddy-ai/

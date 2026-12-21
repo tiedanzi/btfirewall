@@ -13,7 +13,7 @@ except ImportError:                       # Python2
     from urllib2 import Request
     import urllib2 as _u
 
-from public_base import F, Conf, DB, PLUGIN_ROOT
+from public_base import F, Conf, DB, PLUGIN_ROOT, S
 from rule_engine import RuleEngine
 
 KINDS = ('wecom', 'dingtalk', 'generic')
@@ -63,8 +63,8 @@ class Notify(object):
             if k in kv:
                 cur[k] = kv[k]
         url = str(cur.get('url') or '').strip()
-        if url and not re.match(r'^https?://', url, re.I):
-            raise ValueError('推送地址必须以 http:// 或 https:// 开头')
+        if url and not S.valid_webhook_url(url):
+            raise ValueError('推送地址需为 http/https 且不能指向本机回环地址')
         if cur.get('enable') and not url:
             raise ValueError('开启推送前请先填写 Webhook 地址')
         if str(cur.get('kind')) not in KINDS:
@@ -97,11 +97,18 @@ class Notify(object):
         # 自然日零点(本地时区)
         lt = time.localtime(now)
         day0 = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        last_analyze = 0
+        try:
+            p = os.path.join(PLUGIN_ROOT, 'tmp', 'log_pos.json')
+            if os.path.exists(p):
+                last_analyze = int(os.path.getmtime(p))
+        except OSError:
+            last_analyze = 0
         s = {'now': time.strftime('%m-%d %H:%M', lt), 'today': 0, 'ips': 0, 'week': 0,
              'types': [], 'black': 0, 'pending': 0, 'threats': 0, 'last_scan': '尚未扫描',
              'waf_on': bool(Conf.get('waf_on', True)), 'mode': Conf.get('mode', 'standard'),
              'sites': self._site_count(), 'total_rules': 0, 'on_rules': 0,
-             'fp_rate': 0, 'last_attack': None, 'last_analyze': Conf.get('last_analyze') or 0}
+             'fp_rate': 0, 'last_attack': None, 'last_analyze': last_analyze}
         s['mode_name'] = MODE_NAME.get(s['mode'], s['mode'])
 
         row = DB.execute('SELECT COUNT(*) c FROM attack_log WHERE ts>=? AND fp=0',
@@ -328,10 +335,12 @@ class Notify(object):
         upd = {'last_push_ts': now,
                'last_result': ('%s 推送成功' % KIND_NAME.get(c.get('kind'), c.get('kind')))
                if ok else ('推送失败: %s' % err)}
-        if msg_kind == 'status':
-            upd['last_status_ts'] = now
-        elif msg_kind == 'deter':
-            upd['last_deter_ts'] = now
+        # 失败时不更新 last_status_ts/last_deter_ts, 让计划任务 10 分钟后自动重试
+        if ok:
+            if msg_kind == 'status':
+                upd['last_status_ts'] = now
+            elif msg_kind == 'deter':
+                upd['last_deter_ts'] = now
         cur = self.cfg()
         cur.update(upd)
         try:

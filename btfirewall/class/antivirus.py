@@ -5,11 +5,12 @@
 # 处置: 报告 -> 隔离(可恢复) -> 删除 / 白名单 / 误报反馈 -> 自动生成WAF拦截规则 + 告警
 # 资源控制: 增量索引(mtime+size)、文件大小/数量上限、排除目录、限速sleep、超时、可中断
 import os, re, json, time, math, hashlib, shutil, traceback
-from public_base import F, Conf, DB, PLUGIN_ROOT, PLUGIN_DIR, WebServer, Lock, FLock
+from public_base import F, Conf, DB, PLUGIN_ROOT, PLUGIN_DIR, WebServer, Lock, FLock, S
 from rule_engine import RuleEngine
 
 SIG_PATH = os.path.join(PLUGIN_DIR, 'rules', 'virus_signatures.json')
 CUSTOM_SIG = os.path.join(PLUGIN_ROOT, 'rules', 'virus_signatures_custom.json')
+HASH_PATH = os.path.join(PLUGIN_ROOT, 'rules', 'hash_blacklist_custom.json')
 WHITE_PATH = os.path.join(PLUGIN_ROOT, 'rules', 'scan_whitelist.json')
 INDEX_PATH = os.path.join(PLUGIN_ROOT, 'tmp', 'scan_index.json')
 STATE_PATH = os.path.join(PLUGIN_ROOT, 'tmp', 'scan_state.json')
@@ -50,11 +51,67 @@ class Antivirus(object):
     def save_config(self, kv):
         cur = self.get_config()
         for k, v in kv.items():
-            if k in DEFAULT_SCAN:
-                cur[k] = v
+            if k not in DEFAULT_SCAN:
+                continue
+            if k in ('max_file_size',):
+                try:
+                    v = max(65536, min(int(v), 50 * 1024 * 1024))
+                except (TypeError, ValueError):
+                    continue
+            elif k in ('max_files',):
+                try:
+                    v = max(100, min(int(v), 500000))
+                except (TypeError, ValueError):
+                    continue
+            elif k in ('timeout',):
+                try:
+                    v = max(30, min(int(v), 3600))
+                except (TypeError, ValueError):
+                    continue
+            elif k in ('quick_hours',):
+                try:
+                    v = max(1, min(int(v), 720))
+                except (TypeError, ValueError):
+                    continue
+            elif k in ('quarantine_score',):
+                try:
+                    v = max(15, min(int(v), 100))
+                except (TypeError, ValueError):
+                    continue
+            elif k in ('auto_quarantine', 'auto_waf_rule', 'alert_on_found', 'enable'):
+                v = bool(v)
+            elif k in ('targets', 'exclude_dirs'):
+                if not isinstance(v, list):
+                    continue
+                v = [str(x).strip() for x in v if str(x).strip()][:100]
+            cur[k] = v
         Conf.set({'scan': cur})
         Conf.audit('save_scan_config', json.dumps(kv, ensure_ascii=False)[:300])
         return cur
+
+    def get_hash_custom(self):
+        lst = F.read_json(HASH_PATH, []) or []
+        return [x for x in lst if isinstance(x, dict) and x.get('md5')]
+
+    def add_hash(self, md5, name=''):
+        md5 = str(md5 or '').strip().lower()
+        if not re.match(r'^[a-f0-9]{32}$', md5):
+            raise ValueError('MD5 格式应为 32 位十六进制')
+        lst = self.get_hash_custom()
+        if any(x.get('md5') == md5 for x in lst):
+            raise ValueError('该 MD5 已在黑名单中')
+        lst.append({'md5': md5, 'name': str(name or md5)[:120], 'enabled': True})
+        F.write_json(HASH_PATH, lst[:5000])
+        Conf.audit('add_hash_blacklist', md5)
+        return len(lst)
+
+    def del_hash(self, md5):
+        md5 = str(md5 or '').strip().lower()
+        lst = self.get_hash_custom()
+        left = [x for x in lst if x.get('md5') != md5]
+        F.write_json(HASH_PATH, left)
+        Conf.audit('del_hash_blacklist', md5)
+        return len(left)
 
     def get_signatures(self):
         base = F.read_json(SIG_PATH, {}) or {}
@@ -62,6 +119,7 @@ class Antivirus(object):
         sigs = list(base.get('signatures', []))
         for s in custom:
             if isinstance(s, dict) and s.get('pattern'):
+                s = dict(s)
                 s.setdefault('score', 40)
                 s.setdefault('group', 'custom')
                 s.setdefault('name', '自定义特征')
@@ -73,8 +131,15 @@ class Antivirus(object):
                 out.append(s)
             except Exception:
                 bad.append(s.get('id', '?'))
+        hashes = []
+        for h in (base.get('hash_blacklist') or []):
+            if isinstance(h, dict) and h.get('md5'):
+                hashes.append(h)
+        for h in self.get_hash_custom():
+            hashes.append({'md5': h['md5'], 'name': h.get('name', ''), 'enabled': h.get('enabled', True)})
         base['signatures'] = out
         base['invalid'] = bad
+        base['hash_blacklist'] = hashes
         return base
 
     def _load_compiled(self):
@@ -86,25 +151,38 @@ class Antivirus(object):
             except Exception:
                 continue
         sigs['signatures'] = out
+        hm = {}
+        for h in sigs.get('hash_blacklist') or []:
+            if h.get('enabled', True):
+                hm[str(h.get('md5', '')).lower()] = h.get('name', '')
+        sigs['hash_map'] = hm
         return sigs
 
     def update_signatures(self, data):
         """导入/覆盖用户自定义特征（与内置特征库分离，升级插件不丢失）"""
         if not isinstance(data, list):
             raise ValueError('需要特征数组')
+        if len(data) > 500:
+            raise ValueError('自定义特征最多 500 条')
         good = []
         for s in data:
-            if not isinstance(s, dict) or not s.get('pattern') or len(s['pattern']) > 512:
+            if not isinstance(s, dict) or not s.get('pattern') or len(str(s['pattern'])) > 512:
+                continue
+            pat = str(s['pattern'])
+            if not S.valid_regexp(pat):
                 continue
             try:
-                re.compile(s['pattern'])
+                re.compile(pat, re.I)
             except Exception:
                 continue
-            good.append({'id': s.get('id', 'CUS%d' % len(good)),
-                         'name': s.get('name', '自定义特征'),
-                         'group': 'custom', 'pattern': s['pattern'],
-                         'score': min(100, int(s.get('score', 40))),
-                         'desc': s.get('desc', '')})
+            try:
+                score = min(100, max(1, int(s.get('score', 40))))
+            except (TypeError, ValueError):
+                score = 40
+            good.append({'id': str(s.get('id', 'CUS%d' % len(good)))[:32],
+                         'name': str(s.get('name', '自定义特征'))[:120],
+                         'group': 'custom', 'pattern': pat,
+                         'score': score, 'desc': str(s.get('desc', ''))[:200]})
         F.write_json(CUSTOM_SIG, good)
         Conf.audit('update_signatures', '%d条' % len(good))
         return len(good)
@@ -155,41 +233,49 @@ class Antivirus(object):
             ext = fn.lstrip('.').split('.')[-1].lower() if '.' in fn.lstrip('.') else fn.lstrip('.')
         return ext in allow
 
-    def _iter_files(self, sigs, full):
-        cfg = self.get_config()
+    def _iter_files(self, sigs, full, cfg=None):
+        if cfg is None:
+            cfg = self.get_config()
         exclude = set(sigs.get('exclude_dirs', [])) | set(cfg.get('exclude_dirs', []))
         idx = {} if full else (F.read_json(INDEX_PATH, {}) or {})
         since = int(time.time()) - cfg['quick_hours'] * 3600
         n = 0
-        for base in self._targets():
-            for root, dirs, files in os.walk(base):
-                dirs[:] = [d for d in dirs if d not in exclude and not d.startswith('.btfw')]
-                for fn in files:
-                    if n >= cfg['max_files']:
-                        return
-                    if not self._allowed_file(fn, sigs):
-                        continue
-                    p = os.path.join(root, fn)
-                    try:
-                        st = os.stat(p)
-                        if st.st_size > cfg['max_file_size'] or st.st_size == 0:
+        try:
+            for base in self._targets():
+                for root, dirs, files in os.walk(base):
+                    dirs[:] = [d for d in dirs if d not in exclude and not d.startswith('.btfw')]
+                    for fn in files:
+                        if n >= cfg['max_files']:
+                            return
+                        if not self._allowed_file(fn, sigs):
                             continue
-                        key = [int(st.st_mtime), st.st_size]
-                        # 增量: 未变化的文件跳过; 快速模式只关注近期变动文件
-                        if not full and idx.get(p) == key:
+                        p = os.path.join(root, fn)
+                        try:
+                            st = os.stat(p)
+                            if st.st_size > cfg['max_file_size'] or st.st_size == 0:
+                                continue
+                            key = [int(st.st_mtime), st.st_size]
+                            # 增量: 未变化的文件跳过; 快速模式只关注近期变动文件
+                            if not full and idx.get(p) == key:
+                                continue
+                            if not full and cfg['quick_hours'] and st.st_mtime < since:
+                                continue
+                            idx[p] = key
+                        except OSError:
                             continue
-                        if not full and cfg['quick_hours'] and st.st_mtime < since:
-                            continue
-                        idx[p] = key
-                    except OSError:
-                        continue
-                    n += 1
-                    yield p, st
-        F.write_json(INDEX_PATH, idx)
+                        n += 1
+                        yield p, st
+        finally:
+            # 无论正常结束、达到上限还是被停止, 都落盘索引(旧实现在提前 return 时丢失索引)
+            try:
+                F.write_json(INDEX_PATH, idx)
+            except Exception:
+                pass
 
     # ================= 单文件检测 =================
-    def inspect(self, path, sigs, white):
-        cfg = self.get_config()
+    def inspect(self, path, sigs, white, cfg=None):
+        if cfg is None:
+            cfg = self.get_config()
         if any(path.startswith(x) for x in white.get('paths', [])):
             return None, None
         try:
@@ -206,11 +292,11 @@ class Antivirus(object):
         is_conf = os.path.basename(path) in ('.user.ini', '.htaccess') or ext == 'ini'
         score, reasons = 0, []
 
-        # 1) MD5 黑名单
-        for h in sigs.get('hash_blacklist', []):
-            if h.get('enabled') and h.get('md5') == md5:
-                score += 100
-                reasons.append('MD5黑名单:%s' % h.get('name', ''))
+        # 1) MD5 黑名单(O(1) 查找)
+        hname = (sigs.get('hash_map') or {}).get(md5)
+        if hname is not None:
+            score += 100
+            reasons.append('MD5黑名单:%s' % hname)
 
         # 2) 特征库正则（按分组适配文件类型）
         for s in sigs['signatures']:
@@ -297,6 +383,30 @@ class Antivirus(object):
         return -sum((n / float(len(s))) * math.log(n / float(len(s)), 2) for n in c.values())
 
     # ================= 扫描主流程 =================
+    def _count_files(self, sigs, cfg):
+        """全量扫描前快速统计候选文件数(只 walk 不 stat), 用于前端进度百分比"""
+        n = 0
+        exclude = set(sigs.get('exclude_dirs', [])) | set(cfg.get('exclude_dirs', []))
+        try:
+            for base in self._targets():
+                for root, dirs, files in os.walk(base):
+                    dirs[:] = [d for d in dirs if d not in exclude and not d.startswith('.btfw')]
+                    for fn in files:
+                        if self._allowed_file(fn, sigs):
+                            n += 1
+                            if n >= cfg['max_files']:
+                                return n
+        except Exception:
+            return n
+        return n
+
+    @staticmethod
+    def _delete_path_rows(path):
+        try:
+            DB.execute("DELETE FROM scan_file WHERE path=? AND fp=0 AND quarantined=0", (path,))
+        except Exception:
+            pass
+
     def scan(self, full=False, auto_fix=False, targets=None):
         """full=True 全量(忽略增量索引); auto_fix=True 达阈值自动隔离"""
         try:
@@ -308,12 +418,19 @@ class Antivirus(object):
                     cfg = self.get_config()
                     sigs = self._load_compiled()
                     white = self.get_whitelist()
+                    prev = set()
+                    try:
+                        prev = set(x['path'] for x in DB.execute(
+                            "SELECT path FROM scan_file WHERE fp=0 AND action!='deleted'", fetch='all'))
+                    except Exception:
+                        prev = set()
+                    total_est = self._count_files(sigs, cfg) if full else 0
                     state = {'running': True, 'type': 'full' if full else 'quick',
                              'start': start, 'done': 0, 'found': 0, 'current': '',
-                             'total': 0, 'stop': False}
+                             'total': total_est, 'stop': False}
                     F.write_json(STATE_PATH, state)
                     batch, found, n = [], [], 0
-                    for path, st in self._iter_files(sigs, full):
+                    for path, st in self._iter_files(sigs, full, cfg=cfg):
                         if os.path.exists(STOP_PATH):
                             state['stop'] = True
                             break
@@ -323,7 +440,7 @@ class Antivirus(object):
                         n += 1
                         state['done'] = n
                         state['current'] = path
-                        res, _ = self.inspect(path, sigs, white)
+                        res, _ = self.inspect(path, sigs, white, cfg=cfg)
                         if res:
                             found.append(res)
                             batch.append((int(time.time()), res['path'], res['site'],
@@ -331,6 +448,11 @@ class Antivirus(object):
                                           res['level'], res['score'],
                                           '; '.join(res['reasons'])[:1000], 'report'))
                             state['found'] = len(found)
+                            prev.discard(path)
+                        elif path in prev:
+                            # 之前报过、本次已干净(误报撤销/文件已清理): 移除旧记录避免残留
+                            self._delete_path_rows(path)
+                            prev.discard(path)
                         if len(batch) >= 100:
                             self._flush(batch)
                             batch = []
@@ -338,8 +460,13 @@ class Antivirus(object):
                             F.write_json(STATE_PATH, state)
                             time.sleep(0.02)     # 让出CPU, 避免影响线上业务
                     self._flush(batch)
+                    if full:
+                        # 全量扫描: 已不存在的旧检出记录一并清理
+                        for p in list(prev):
+                            if not os.path.exists(p):
+                                self._delete_path_rows(p)
                     state['running'] = False
-                    state['total'] = n
+                    state['total'] = total_est if full else n
                     state['duration'] = int(time.time()) - start
                     F.write_json(STATE_PATH, state)
                     # 自动隔离 + 规则联动 + 告警
@@ -379,6 +506,8 @@ class Antivirus(object):
         if not batch:
             return
         c = DB.conn()
+        # 同一路径只保留最新检测结果(先删旧行再插入), 避免多次扫描结果重复累积
+        c.executemany('DELETE FROM scan_file WHERE path=?', [(r[1],) for r in batch])
         c.executemany('INSERT INTO scan_file(ts,path,site,size,mtime,md5,level,score,reasons,action)'
                       ' VALUES(?,?,?,?,?,?,?,?,?,?)', batch)
         c.commit()
@@ -388,6 +517,7 @@ class Antivirus(object):
         # 与规则引擎联动: 把木马URL加入拦截规则
         if cfg['auto_waf_rule'] and found:
             re_ = RuleEngine()
+            added = 0
             for r in sorted(found, key=lambda x: -x['score'])[:20]:
                 if r['level'] in ('critical', 'high'):
                     m = re.search(r'/www/wwwroot/[^/]+/(.+)$', r['path'])
@@ -410,14 +540,16 @@ class Antivirus(object):
                             re_.add_rule('path_scan', '木马文件拦截:%s' % os.path.basename(r['path']),
                                          pat, level='high', mode='block',
                                          note='杀毒模块自动生成', source='antivirus')
+                            added += 1
                         except Exception:
                             pass
-            try:
-                from waf_deploy import WafDeploy
-                # 只重写已注入站点的 WAF 文件, 不给未开启防护的站点隐式注入
-                WafDeploy().enable_all(Conf.get('waf_on', True))
-            except Exception:
-                pass
+            if added:
+                try:
+                    from waf_deploy import WafDeploy
+                    # 只重写已开启防护站点的 WAF 文件, 不再重写全局/全部站点并重复 reload
+                    WafDeploy().deploy_all_sites()
+                except Exception:
+                    pass
         # 告警
         if cfg['alert_on_found'] and (acted or any(r['level'] == 'critical' for r in found)):
             try:
@@ -456,8 +588,8 @@ class Antivirus(object):
     def quarantine_all(self, min_score=None):
         cfg = self.get_config()
         th = int(min_score or cfg['quarantine_score'])
-        rows = DB.execute('SELECT * FROM scan_file WHERE score>=? AND quarantined=0 AND fp=0',
-                          (th,), fetch='all')
+        rows = DB.execute("SELECT * FROM scan_file WHERE score>=? AND quarantined=0 AND fp=0 "
+                          "AND action != 'deleted'", (th,), fetch='all')
         n = 0
         for r in rows:
             try:
@@ -472,6 +604,14 @@ class Antivirus(object):
         row = self._row(file_id)
         if not row['quarantined'] or not row['qpath'] or not os.path.exists(row['qpath']):
             raise IOError('隔离文件不存在')
+        if os.path.exists(row['path']):
+            raise IOError('原路径已存在同名文件，为避免覆盖已取消恢复，请先手工处理该文件')
+        d = os.path.dirname(row['path'])
+        if d and not os.path.isdir(d):
+            try:
+                os.makedirs(d)
+            except OSError:
+                pass
         shutil.move(row['qpath'], row['path'])
         DB.execute('UPDATE scan_file SET action=?, quarantined=0, qpath=? WHERE id=?',
                    ('restored', '', file_id))
@@ -483,9 +623,10 @@ class Antivirus(object):
         row = self._row(file_id)
         if not row['quarantined']:
             raise IOError('仅允许删除已隔离文件')
-        if os.path.exists(row['qpath']):
+        if row['qpath'] and os.path.exists(row['qpath']):
             os.remove(row['qpath'])
-        DB.execute('UPDATE scan_file SET action=? WHERE id=?', ('deleted', file_id))
+        DB.execute("UPDATE scan_file SET action='deleted', quarantined=0, qpath='' WHERE id=?",
+                   (file_id,))
         Conf.audit('delete_infected', row['path'])
         return True
 
@@ -520,7 +661,7 @@ class Antivirus(object):
     # ================= 查询 / 进度 / 控制 =================
     def get_results(self, page=1, limit=20, level=None, site=None, keyword=None,
                     include_fp=False):
-        where, params = ['1=1'], []
+        where, params = ["action != 'deleted'"], []
         if not include_fp:
             where.append('fp=0')
         if level:
@@ -528,9 +669,15 @@ class Antivirus(object):
         if site:
             where.append('site=?'); params.append(site)
         if keyword:
-            where.append('(path LIKE ? OR reasons LIKE ?)')
-            params += ['%%%s%%' % keyword, '%%%s%%' % keyword]
+            like = '%%%s%%' % str(keyword).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+            where.append("(path LIKE ? ESCAPE '\\' OR reasons LIKE ? ESCAPE '\\')")
+            params += [like, like]
         cond = ' AND '.join(where)
+        try:
+            page = max(1, int(page or 1))
+            limit = max(1, min(int(limit or 20), 500))
+        except (TypeError, ValueError):
+            page, limit = 1, 20
         total = DB.execute('SELECT COUNT(*) c FROM scan_file WHERE %s' % cond, params, fetch='one')['c']
         rows = DB.execute('SELECT * FROM scan_file WHERE %s ORDER BY score DESC, id DESC '
                           'LIMIT ? OFFSET ?' % cond,
@@ -540,15 +687,18 @@ class Antivirus(object):
         return {'total': total, 'rows': rows, 'page': page, 'limit': limit}
 
     def get_stats(self):
-        levels = DB.execute('SELECT level, COUNT(*) c FROM scan_file WHERE fp=0 GROUP BY level', fetch='all')
-        sites = DB.execute('SELECT site, COUNT(*) c FROM scan_file WHERE fp=0 '
-                           'GROUP BY site ORDER BY c DESC LIMIT 10', fetch='all')
+        base = "fp=0 AND action != 'deleted'"
+        levels = DB.execute('SELECT level, COUNT(*) c FROM scan_file WHERE %s '
+                            'GROUP BY level' % base, fetch='all')
+        sites = DB.execute('SELECT site, COUNT(*) c FROM scan_file WHERE %s '
+                           'GROUP BY site ORDER BY c DESC LIMIT 10' % base, fetch='all')
         tasks = DB.execute('SELECT * FROM scan_task ORDER BY id DESC LIMIT 10', fetch='all')
         for t in tasks:
             t['time_str'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t['ts']))
         return {'levels': levels, 'sites': sites, 'tasks': tasks,
-                'quarantined': DB.execute('SELECT COUNT(*) c FROM scan_file WHERE quarantined=1',
-                                         fetch='one')['c'],
+                'quarantined': DB.execute(
+                    "SELECT COUNT(*) c FROM scan_file WHERE quarantined=1 AND action != 'deleted'",
+                    fetch='one')['c'],
                 'whitelist': self.get_whitelist(),
                 'signature_count': len(self.get_signatures().get('signatures', []))}
 
@@ -560,6 +710,7 @@ class Antivirus(object):
         return True
 
     def export_report(self, fmt='csv'):
+        fmt = 'csv' if str(fmt or '').lower() == 'csv' else 'json'
         rows = self.get_results(1, 100000)['rows']
         path = os.path.join(PLUGIN_ROOT, 'logs', 'scan_report_%s.%s' %
                             (time.strftime('%Y%m%d%H%M%S'), fmt))

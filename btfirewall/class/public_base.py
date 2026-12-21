@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # 公共工具：路径、配置读写、SQLite、锁、Web服务探测、面板模块兼容层
-import os, sys, json, time, hashlib, sqlite3, threading
+import os, sys, json, time, hashlib, sqlite3, threading, copy, re, io
 try:
     import fcntl          # Linux/宝塔生产环境
 except ImportError:
@@ -167,8 +167,13 @@ class FLock(object):
 
 
 class Conf(object):
-    """插件主配置（settings.json）"""
+    """插件主配置（settings.json）
+
+    读取带进程内缓存(按 mtime+size 失效)，避免热路径(日志分析/扫描/轮询)反复读盘与深拷贝默认值。
+    """
     PATH = os.path.join(PLUGIN_ROOT, 'settings.json')
+    _cache = {'key': None, 'merged': None}
+    _audit_local = threading.local()
 
     DEFAULT = {
         'waf_on': True,
@@ -202,20 +207,44 @@ class Conf(object):
             'status_enable': True, 'status_interval': 6,
             'deter_enable': True, 'deter_min': 5, 'deter_gap': 60
         },
+        'login_guard': {                    # 登录/后台暴破专项防护(默认关闭)
+            'enable': False,
+            'paths': ['/wp-login.php', '/admin/login', '/login', '/user/login', '/api/login'],
+            'threshold': 10, 'window': 600, 'ban': 3600
+        },
+        'fim': {                            # 文件完整性监控(默认关闭)
+            'enable': False, 'interval': 3600
+        },
+        'weekly_report': {                  # 每周一推送防护摘要(默认关闭)
+            'enable': False
+        },
         'audit': True
     }
 
     @classmethod
+    def _file_key(cls):
+        try:
+            st = os.stat(cls.PATH)
+            return (st.st_mtime, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    @classmethod
     def get(cls, key=None, default=None):
-        data = F.read_json(cls.PATH, {}) or {}
-        # 必须深拷贝默认值: 旧实现 dict(DEFAULT) 是浅拷贝, 嵌套 dict 与 DEFAULT 共享引用,
-        # 一次 Conf.get + 修改就会污染默认值, 导致保存的配置被再次读回的旧值覆盖
-        merged = json.loads(json.dumps(cls.DEFAULT))
-        for k, v in data.items():
-            if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                merged[k].update(v)
-            else:
-                merged[k] = v
+        k = cls._file_key()
+        if cls._cache['key'] != k or cls._cache['merged'] is None:
+            data = F.read_json(cls.PATH, {}) or {}
+            # 必须深拷贝默认值: 旧实现 dict(DEFAULT) 是浅拷贝, 嵌套 dict 与 DEFAULT 共享引用,
+            # 一次 Conf.get + 修改就会污染默认值, 导致保存的配置被再次读回的旧值覆盖
+            merged = json.loads(json.dumps(cls.DEFAULT))
+            for kk, v in data.items():
+                if isinstance(v, dict) and isinstance(merged.get(kk), dict):
+                    merged[kk].update(v)
+                else:
+                    merged[kk] = v
+            cls._cache['key'] = k
+            cls._cache['merged'] = merged
+        merged = copy.deepcopy(cls._cache['merged'])
         if key is None:
             return merged
         return merged.get(key, default)
@@ -225,7 +254,25 @@ class Conf(object):
         data = cls.get()
         data.update(kv)
         F.write_json(cls.PATH, data)
+        cls._cache['key'] = None
         return True
+
+    @classmethod
+    def invalidate(cls):
+        cls._cache['key'] = None
+
+    @classmethod
+    def set_audit_user(cls, user):
+        """记录当前请求的操作者(线程局部)，供 Conf.audit 写入审计日志"""
+        try:
+            cls._audit_local.user = str(user or '')
+        except Exception:
+            pass
+
+    @classmethod
+    def audit_user(cls):
+        return (getattr(cls._audit_local, 'user', '') or
+                os.environ.get('BT_USER', '') or 'admin')
 
     @classmethod
     def audit(cls, action, detail=''):
@@ -234,12 +281,25 @@ class Conf(object):
         log = os.path.join(PLUGIN_ROOT, 'logs', 'audit.log')
         line = '%s | %s | %s | %s\n' % (
             time.strftime('%Y-%m-%d %H:%M:%S'),
-            os.environ.get('BT_USER', 'admin'), action, str(detail)[:500])
+            cls.audit_user(), action, str(detail)[:500])
         try:
-            with open(log, 'a') as fp:
-                fp.write(line)
+            # 审计日志轮转: 超过 5MB 归档为 audit.log.1(保留 1 份)
+            if os.path.exists(log) and os.path.getsize(log) > 5 * 1024 * 1024:
+                bak = log + '.1'
+                if os.path.exists(bak):
+                    os.remove(bak)
+                os.rename(log, bak)
         except Exception:
             pass
+        try:
+            with io.open(log, 'a', encoding='utf-8') as fp:
+                fp.write(line)
+        except Exception:
+            try:
+                with open(log, 'a') as fp:
+                    fp.write(line)
+            except Exception:
+                pass
 
 
 class DB(object):
@@ -247,6 +307,8 @@ class DB(object):
     PATH = os.path.join(PLUGIN_ROOT, 'db', 'btfirewall.db')
     _conn = {}
     _mu = threading.Lock()
+    _inited = False
+    _inited_inode = None
 
     @classmethod
     def conn(cls):
@@ -261,6 +323,13 @@ class DB(object):
 
     @classmethod
     def init_db(cls):
+        # 每个进程只初始化一次(数据库文件被删除重建时 inode 变化会自动重新初始化)
+        try:
+            inode = os.stat(cls.PATH).st_ino
+        except OSError:
+            inode = None
+        if cls._inited and inode is not None and inode == cls._inited_inode:
+            return
         c = cls.conn()
         c.executescript('''
         CREATE TABLE IF NOT EXISTS attack_log(
@@ -291,6 +360,10 @@ class DB(object):
         CREATE TABLE IF NOT EXISTS scan_task(
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, type TEXT,
             files INTEGER, threats INTEGER, duration INTEGER, status TEXT, detail TEXT);
+        CREATE TABLE IF NOT EXISTS fim_event(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, site TEXT, path TEXT,
+            event TEXT, size INTEGER, mtime INTEGER, md5 TEXT, ack INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_fim_ts ON fim_event(ts);
         ''')
         # 老库迁移: alerts 增加 cool_key(同类告警冷却键)
         try:
@@ -299,7 +372,21 @@ class DB(object):
                 c.execute("ALTER TABLE alerts ADD COLUMN cool_key TEXT DEFAULT ''")
         except Exception:
             pass
+        # 老库迁移: 同一路径的历史重复扫描记录只保留最新一条
+        try:
+            dup = c.execute('SELECT COUNT(*) FROM (SELECT path FROM scan_file '
+                            'GROUP BY path HAVING COUNT(*) > 1)').fetchone()[0]
+            if dup:
+                c.execute('DELETE FROM scan_file WHERE id NOT IN '
+                          '(SELECT MAX(id) FROM scan_file GROUP BY path)')
+        except Exception:
+            pass
         c.commit()
+        cls._inited = True
+        try:
+            cls._inited_inode = os.stat(cls.PATH).st_ino
+        except OSError:
+            cls._inited_inode = None
 
     @classmethod
     def execute(cls, sql, params=(), fetch=False):
@@ -318,6 +405,9 @@ class DB(object):
 
 class WebServer(object):
     """探测本机 Nginx / Apache 与宝塔面板常用路径"""
+    _test_cache = {}
+    TEST_TTL = 30
+
     @staticmethod
     def nginx_conf():
         for p in ('/www/server/nginx/conf/nginx.conf',):
@@ -361,20 +451,32 @@ class WebServer(object):
 
     @staticmethod
     def test_config(web):
-        """配置下发前校验语法，避免把站点搞挂"""
+        """配置下发前校验语法，避免把站点搞挂
+
+        结果缓存 30 秒: 总览/诊断页轮询会频繁调用，避免每次请求都 fork 一次 nginx -t。
+        任何配置写入后调用 WebServer.invalidate_test_cache() 强制刷新。
+        """
         import subprocess
+        now = time.time()
+        c = WebServer._test_cache.get(web)
+        if c and now - c[0] < WebServer.TEST_TTL:
+            return c[1]
         b = WebServer.nginx_bin() if web == 'nginx' else WebServer.apache_bin()
         if not b:
             return None    # 无法校验
         cmd = [b, '-t']
-        if web == 'apache' and os.path.basename(b) in ('httpd', 'apachectl'):
-            cmd = [b, '-t']
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             _communicate(p, 20)
-            return p.returncode == 0
+            res = p.returncode == 0
         except Exception:
-            return False
+            res = False
+        WebServer._test_cache[web] = (now, res)
+        return res
+
+    @staticmethod
+    def invalidate_test_cache():
+        WebServer._test_cache = {}
 
     @staticmethod
     def cmd(cmd, timeout=10):
@@ -390,22 +492,69 @@ class WebServer(object):
 
     @staticmethod
     def access_logs(web='nginx'):
-        """返回访问日志文件列表（含切割历史，供分析器回溯）"""
-        logs = []
-        if web == 'nginx':
-            logs.append('/www/wwwlogs/access.log')
-            d = '/www/wwwlogs'
-        else:
-            logs.append('/www/wwwlogs/access_log')
-            d = '/www/wwwlogs'
+        """返回访问日志文件列表(含分站日志与切割历史, 最新优先, 供分析器回溯)
+
+        宝塔站点默认把访问日志写到 /www/wwwlogs/<域名>.log，旧实现只收集 access.log，
+        导致多站点场景大部分日志漏采；这里统一收集 .log(排除 error) 与 access_log 系列。
+        """
+        d = '/www/wwwlogs'
+        if not os.path.exists(d):
+            return []
         try:
-            if os.path.exists(d):
-                for f in os.listdir(d):
-                    if f.startswith('access.log-') or f.endswith('-access.log'):
-                        logs.append(os.path.join(d, f))
+            names = os.listdir(d)
         except Exception:
-            pass
-        return [p for p in sorted(set(logs)) if os.path.exists(p)]
+            return []
+        logs = []
+        for f in names:
+            low = f.lower()
+            if (low.endswith('.error.log') or low.endswith('_error.log') or
+                    low.endswith('-error.log') or low.endswith('.error') or 'error_log' in low):
+                continue
+            if not os.path.isfile(os.path.join(d, f)):
+                continue
+            if web == 'nginx':
+                if (f in ('access.log', 'access_log') or
+                        low.startswith('access.log-') or low.startswith('access_log-') or
+                        low.endswith('-access.log') or low.endswith('-access_log') or
+                        low.endswith('.log') or low.endswith('-access_log')):
+                    logs.append(os.path.join(d, f))
+            else:
+                if (f in ('access_log', 'access.log') or
+                        low.startswith('access_log-') or low.startswith('access.log-') or
+                        low.endswith('-access_log') or low.endswith('-access.log') or
+                        low.endswith('.log')):
+                    logs.append(os.path.join(d, f))
+        out, seen = [], set()
+        for p in logs:
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+        # 按修改时间倒序(最新日志优先), 避免旧实现按文件名字典序漏掉最新切割文件
+        def _mt(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0
+        out.sort(key=_mt, reverse=True)
+        return out
+
+    @staticmethod
+    def site_for_log(path):
+        """从日志文件名推断归属站点: /www/wwwlogs/demo.test.log -> demo.test"""
+        base = os.path.basename(path or '')
+        low = base.lower()
+        if not base or low in ('access', 'access_log', 'error', 'error.log'):
+            return ''
+        if low.startswith('access.log') or low.startswith('access_log') or \
+                low.startswith('access-') or low.startswith('access_'):
+            return ''
+        m = re.match(r'^(.+?)(?:\.log|_log|-access\.log|-access_log)(?:[.\-].*)?$', base, re.I)
+        if not m:
+            return ''
+        name = m.group(1)
+        if not name or name.lower() in ('access', 'access_log', 'error'):
+            return ''
+        return name[:100]
 
     @staticmethod
     def reload(web):
@@ -415,11 +564,27 @@ class WebServer(object):
             'apache': ['/etc/init.d/httpd', 'graceful'],
         }
         c = cmds.get(web)
-        if not c or not os.path.exists(c[0]):
+        if c and os.path.exists(c[0]):
+            try:
+                r = subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                _communicate(r, 30)
+                if r.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        # init 脚本不可用时回退到二进制自带 reload 命令
+        b = WebServer.nginx_bin() if web == 'nginx' else WebServer.apache_bin()
+        if not b:
             return False
         try:
-            r = subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            out, err = _communicate(r, 30)
+            if web == 'nginx':
+                cmd = [b, '-s', 'reload']
+            elif os.path.basename(b) in ('httpd', 'apache2'):
+                cmd = [b, '-k', 'graceful']
+            else:
+                cmd = [b, 'graceful']
+            r = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _communicate(r, 30)
             return r.returncode == 0
         except Exception:
             return False
@@ -447,20 +612,38 @@ class S(object):
     """安全小工具"""
     @staticmethod
     def valid_ip(ip):
-        import re
-        if not ip or len(ip) > 45:
+        if not ip or len(str(ip)) > 45:
             return False
-        ip = str(ip)
-        if ':' in ip:      # IPv6: 只做字符与段数粗校验
-            return bool(re.match(r'^[0-9a-fA-F:]+$', ip)) and ip.count(':') >= 2
+        ip = str(ip).strip()
+        if ':' in ip:      # IPv6: 优先用 inet_pton 严格校验, 不可用时退化到分组校验
+            try:
+                import socket
+                if hasattr(socket, 'inet_pton'):
+                    socket.inet_pton(socket.AF_INET6, ip)
+                    return True
+            except Exception:
+                return False
+            if not re.match(r'^[0-9a-fA-F:]+$', ip) or ':::' in ip:
+                return False
+            parts = ip.split('::')
+            if len(parts) > 2:
+                return False
+            groups = [g for g in (parts[0].split(':') if parts[0] else [])] + \
+                     [g for g in (parts[1].split(':') if len(parts) > 1 and parts[1] else [])]
+            if any((not g or len(g) > 4) for g in groups):
+                return False
+            if len(parts) == 1 and len(groups) != 8:
+                return False
+            if len(parts) == 2 and len(groups) > 7:
+                return False
+            return True
         return S.ip_to_int(ip) is not None
 
     @staticmethod
     def valid_cidr(cidr):
-        import re
-        if '/' not in cidr:
+        if '/' not in str(cidr or ''):
             return False
-        ip, bits = cidr.split('/', 1)
+        ip, bits = str(cidr).split('/', 1)
         if not S.valid_ip(ip) or ':' in ip:
             return False
         return bits.isdigit() and 0 <= int(bits) <= 32
@@ -557,16 +740,62 @@ class S(object):
     @staticmethod
     def valid_regexp(p):
         """防御性校验正则，避免 ReDoS 与恶意注入"""
-        import re
         if not p or len(p) > 512:
             return False
         try:
             re.compile(p)
         except Exception:
             return False
-        # 限制嵌套量词导致的指数回溯
+        # 限制嵌套量词导致的指数回溯: (a+)+ / (a*)* / (.*)+ / (a+){2,} 等
+        if re.search(r'\((?:[^()\\]|\\.)*[*+](?:[^()\\]|\\.)*\)\s*(?:[*+]|\{\d+,?\d*\})', p):
+            return False
         if re.search(r'[*+]\)\s*[*+{]', p):
             return False
+        return True
+
+    @staticmethod
+    def pcre_risky(p):
+        """检测 Nginx PCRE 可能拒绝或语义不一致的写法(下发前提示)"""
+        s = str(p or '')
+        # PCRE 的 lookbehind 必须是固定长度: 含变长量词/分支时 Nginx 会校验失败
+        for m in re.finditer(r'\(\?<[=!]([^)]*)\)', s):
+            body = m.group(1)
+            if re.search(r'[*+{]', body):
+                return True
+        return False
+
+    @staticmethod
+    def valid_webhook_url(url, allow_private=True):
+        """Webhook 地址校验: 仅 http/https, 禁止回环与链路本地地址(降低 SSRF 风险)"""
+        try:
+            from urllib.parse import urlparse
+        except ImportError:
+            from urlparse import urlparse
+        u = str(url or '').strip()
+        if not u or len(u) > 1024:
+            return False
+        try:
+            p = urlparse(u)
+        except Exception:
+            return False
+        if p.scheme not in ('http', 'https'):
+            return False
+        host = (p.hostname or '').lower()
+        if not host:
+            return False
+        if host in ('localhost', '0.0.0.0', '::1', '127.0.0.1') or \
+                host.startswith('127.') or host.startswith('169.254.'):
+            return False
+        if not allow_private:
+            import socket
+            try:
+                ip = socket.gethostbyname(host)
+                parts = [int(x) for x in ip.split('.')]
+                if parts[0] == 10 or (parts[0] == 172 and 16 <= parts[1] <= 31) or \
+                        (parts[0] == 192 and parts[1] == 168):
+                    return False
+            except Exception:
+                pass
         return True
 
     # 兼容别名

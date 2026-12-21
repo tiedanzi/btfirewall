@@ -5,7 +5,7 @@
 # 站点层: 每个站点 vhost 注入 include, 拦截 URL/UA/Referer/注入/扫描/木马访问
 # 端口层: port_proto 规则联动系统防火墙(iptables/firewalld), 可选显式开启
 # 安全: 所有改动先备份、nginx -t / httpd -t 校验通过才 reload, 失败自动回滚
-import os, re, json, time, sys
+import os, re, json, time, sys, shutil
 from public_base import F, Conf, DB, PLUGIN_ROOT, PLUGIN_DIR, WebServer, Lock, S
 from rule_engine import RuleEngine
 
@@ -14,6 +14,9 @@ NG_DIR = os.path.join(WAF_DIR, 'vhost')
 AP_DIR = os.path.join(WAF_DIR, 'apache')
 GL_DIR = os.path.join(WAF_DIR, 'global')
 CONF_BACKUP = os.path.join(PLUGIN_ROOT, 'backup', 'conf')
+HIST_DIR = os.path.join(PLUGIN_ROOT, 'backup', 'waf_hist')
+HIST_INDEX = os.path.join(PLUGIN_ROOT, 'tmp', 'waf_history.json')
+HIST_KEEP = 20
 MARK_RE = re.compile(r'[ \t]*#BTFW-BEGIN.*?#BTFW-END[ \t]*\r?\n?', re.S)
 SERVER_OPEN_RE = re.compile(r'(?m)^[ \t]*server\s*\{')
 VHOST_OPEN_RE = re.compile(r'<VirtualHost[^>]*>', re.I)
@@ -42,16 +45,84 @@ APACHE_COND_LIMIT = 80       # 单站点 Apache 最多 RewriteCond 条数
 class WafDeploy(object):
     def __init__(self):
         self._mu = Lock.get('deploy')
-        for d in (NG_DIR, AP_DIR, GL_DIR, CONF_BACKUP):
+        for d in (NG_DIR, AP_DIR, GL_DIR, CONF_BACKUP, HIST_DIR):
             try:
                 if not os.path.isdir(d):
                     os.makedirs(d)
             except Exception:
                 pass
 
+    # ================= 快照 / 回滚工具 =================
+    @staticmethod
+    def _snapshot(paths):
+        """读取一组文件当前内容(不存在记为 None), 用于失败时原样恢复"""
+        snap = {}
+        for p in paths:
+            if not p:
+                continue
+            try:
+                if os.path.isfile(p):
+                    with open(p, 'rb') as fp:
+                        snap[p] = fp.read()
+                else:
+                    snap[p] = None
+            except Exception:
+                snap[p] = None
+        return snap
+
+    @staticmethod
+    def _restore_snapshot(snap):
+        for p, content in (snap or {}).items():
+            try:
+                if content is None:
+                    if os.path.exists(p):
+                        os.remove(p)
+                else:
+                    d = os.path.dirname(p)
+                    if d and not os.path.isdir(d):
+                        os.makedirs(d)
+                    with open(p, 'wb') as fp:
+                        fp.write(content)
+            except Exception:
+                pass
+        try:
+            WebServer.invalidate_test_cache()
+        except Exception:
+            pass
+
+    def _deploy_state_paths(self, extra=None):
+        """当前所有"生成文件 + 站点开关 + 全局名单 + vhost"路径, 用于批量下发快照"""
+        paths = []
+        for d in (NG_DIR, AP_DIR, GL_DIR):
+            try:
+                for f in os.listdir(d):
+                    if f.endswith('.conf') or f.endswith('.map') or f == '.sites.json':
+                        paths.append(os.path.join(d, f))
+            except Exception:
+                pass
+        for d in (WebServer.nginx_vhost_dir(), WebServer.apache_vhost_dir()):
+            if not d:
+                continue
+            try:
+                for f in os.listdir(d):
+                    if f.endswith('.conf'):
+                        paths.append(os.path.join(d, f))
+            except Exception:
+                pass
+        for p in (extra or []):
+            if p:
+                paths.append(p)
+        # 去重
+        out, seen = [], set()
+        for p in paths:
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
     # ================= 规则库 -> 拦截指令 =================
     @staticmethod
-    def collect_deploy_rules(limit=DEPLOY_RULE_LIMIT):
+    def collect_deploy_rules(limit=DEPLOY_RULE_LIMIT, rules=None):
         """把规则库中"启用 + 动作为拦截"的规则整理为可下发列表。
 
         返回 (items, skipped):
@@ -61,10 +132,11 @@ class WafDeploy(object):
         导致"界面显示拦截、实际只记录"; 这里统一改为全量下发。
         """
         items, skipped, seen = [], [], set()
-        try:
-            rules = RuleEngine().get_rules()
-        except Exception:
-            rules = {}
+        if rules is None:
+            try:
+                rules = RuleEngine().get_rules()
+            except Exception:
+                rules = {}
         for rtype, var in NGX_RULE_VARS.items():
             for r in rules.get(rtype, []):
                 if not r.get('on', True):
@@ -82,6 +154,10 @@ class WafDeploy(object):
                     re.compile(pat)
                 except Exception:
                     skipped.append({'type': rtype, 'pattern': pat[:60], 'reason': '正则非法'})
+                    continue
+                if S.pcre_risky(pat):
+                    skipped.append({'type': rtype, 'pattern': pat[:60],
+                                    'reason': 'Nginx PCRE 不兼容(变长 lookbehind)'})
                     continue
                 if len(items) >= limit:
                     skipped.append({'type': rtype, 'pattern': pat[:60],
@@ -102,6 +178,21 @@ class WafDeploy(object):
         return {'total': len(items), 'by_type': by_type, 'skipped': skipped[:30],
                 'skipped_count': len(skipped), 'limit': DEPLOY_RULE_LIMIT}
 
+    def _build_ctx(self):
+        """批量下发时一次性加载规则/配置/频率计划, 避免每个站点重复读盘与编译"""
+        s = Conf.get()
+        try:
+            rules = RuleEngine().get_rules()
+        except Exception:
+            rules = {}
+        items, skipped = self.collect_deploy_rules(rules=rules)
+        try:
+            patterns = F.read_json(os.path.join(PLUGIN_DIR, 'rules', 'nginx_patterns.json'), {}) or {}
+        except Exception:
+            patterns = {}
+        return {'s': s, 'rules': rules, 'items': items, 'skipped': skipped,
+                'freq': self.freq_plan(rules=rules), 'patterns': patterns}
+
     # ================= 基础设施: 备份/校验/回滚 =================
     @staticmethod
     def _backup_conf(path, text):
@@ -120,20 +211,34 @@ class WafDeploy(object):
     def _strip_marks(text):
         return MARK_RE.sub('', text)
 
-    def _safe_write(self, path, text, web, verify=True):
-        """写配置 -> 语法校验 -> 失败自动回滚原文件
+    def _safe_write(self, path, text, web, verify=True, extra_restore=None):
+        """写配置 -> 语法校验 -> 失败自动回滚原文件(及关联生成文件)
 
         verify=False 用于批量下发: 逐站点校验会执行 N 次 nginx -t, 站点多时非常慢,
         批量场景改为全部写完后再统一校验一次。
         """
         orig = F.read_file(path)
         self._backup_conf(path, orig)
-        F.write_file(path, text)
+        try:
+            F.write_file(path, text)
+        except Exception:
+            F.write_file(path, orig)
+            raise
         if not verify:
             return True
+        try:
+            WebServer.invalidate_test_cache()
+        except Exception:
+            pass
         ok = WebServer.test_config(web)
         if ok is False:
             F.write_file(path, orig)
+            if extra_restore:
+                self._restore_snapshot(extra_restore)
+            try:
+                WebServer.invalidate_test_cache()
+            except Exception:
+                pass
             raise RuntimeError('%s 配置校验失败, 已自动回滚: %s' % (web, path))
         return True
 
@@ -144,47 +249,69 @@ class WafDeploy(object):
     def deploy_global(self):
         with self._mu:
             result = {'nginx': False, 'apache': False, 'errors': []}
-            # 先确保被 include 的文件一定存在, 否则 nginx -t 直接失败
+            nc = WebServer.nginx_conf()
+            ac = WebServer.apache_conf()
+            ng_paths = [os.path.join(GL_DIR, 'btfirewall_global.conf'),
+                        os.path.join(GL_DIR, 'blacklist.map'), nc]
+            ap_paths = [os.path.join(GL_DIR, 'btfirewall_apache.conf'), ac]
+            ng_snap = self._snapshot(ng_paths)
+            ap_snap = self._snapshot(ap_paths)
+            # 先生成被 include 的文件(失败时随快照一起回滚)
             self.sync_blacklist_map()
             self._write_nginx_global()
             self._write_apache_global()
-            # Nginx: include 注入 http{} 之后
-            nc = WebServer.nginx_conf()
+            # Nginx: include 注入 http{} 之后 -> 校验 -> 失败恢复 nginx 组全部文件
             if nc:
                 try:
                     text = self._strip_marks(F.read_file(nc))
                     inc = self._marker('include %s;\n' % os.path.join(GL_DIR, 'btfirewall_global.conf'))
                     m = re.search(r'\bhttp\s*\{', text)
-                    if m:
-                        text = text[:m.end()] + '\n' + inc + text[m.end():]
-                        self._safe_write(nc, text, 'nginx')
-                        result['nginx'] = True
+                    if not m:
+                        raise RuntimeError('nginx.conf 中未找到 http{} 块')
+                    text = text[:m.end()] + '\n' + inc + text[m.end():]
+                    self._safe_write(nc, text, 'nginx', verify=False)
+                    try:
+                        WebServer.invalidate_test_cache()
+                    except Exception:
+                        pass
+                    if WebServer.test_config('nginx') is False:
+                        raise RuntimeError('nginx 配置校验失败')
+                    WebServer.reload('nginx')
+                    result['nginx'] = True
                 except Exception as e:
+                    self._restore_snapshot(ng_snap)
                     result['errors'].append('nginx: %s' % e)
-            # Apache: IncludeOptional 追加到主配置末尾
-            ac = WebServer.apache_conf()
+            # Apache: IncludeOptional 追加到主配置末尾 -> 校验 -> 失败恢复 apache 组全部文件
             if ac:
                 try:
                     text = self._strip_marks(F.read_file(ac))
                     inc = self._marker('IncludeOptional %s\n' %
                                        os.path.join(GL_DIR, 'btfirewall_apache.conf'))
-                    self._safe_write(ac, text.rstrip() + '\n' + inc, 'apache')
+                    self._safe_write(ac, text.rstrip() + '\n' + inc, 'apache', verify=False)
+                    try:
+                        WebServer.invalidate_test_cache()
+                    except Exception:
+                        pass
+                    if WebServer.test_config('apache') is False:
+                        raise RuntimeError('apache 配置校验失败')
+                    WebServer.reload('apache')
                     result['apache'] = True
                 except Exception as e:
+                    self._restore_snapshot(ap_snap)
                     result['errors'].append('apache: %s' % e)
-            if result['nginx']:
-                WebServer.reload('nginx')
-            if result['apache']:
-                WebServer.reload('apache')
             Conf.audit('deploy_global', json.dumps(result, ensure_ascii=False)[:300])
             self._record({'time': int(time.time()), 'result': result})
+            if result['nginx'] or result['apache']:
+                self._save_waf_history('global')
             return result
 
     @staticmethod
-    def freq_plan():
+    def freq_plan(rules=None):
         """频率规则 -> 每个规则独立 zone + map(仅命中 URI 计数), 不生成 location, 不影响站点路由"""
         out = []
-        for r in RuleEngine().get_rules('freq'):
+        if rules is None:
+            rules = RuleEngine().get_rules()
+        for r in rules.get('freq', []):
             if not r.get('on', True) or r.get('mode') != 'block':
                 continue
             pat = str(r.get('pattern') or '')
@@ -199,8 +326,9 @@ class WafDeploy(object):
                         'zone': 'btfw_freq_%d' % n, 'key': '$btfw_freq_key_%d' % n})
         return out
 
-    def _write_nginx_global(self):
-        s = Conf.get()
+    def _write_nginx_global(self, s=None):
+        if s is None:
+            s = Conf.get()
         lr = s.get('limit_req', {})
         bad_ua = (F.read_json(os.path.join(PLUGIN_DIR, 'rules', 'nginx_patterns.json'), {}) or {}) \
             .get('bad_ua', '(sqlmap|nikto|masscan|zgrab|nessus)')
@@ -214,8 +342,9 @@ class WafDeploy(object):
                              r'mp4|webm|mp3|zip|gz|txt)$')
                 map_lines.append('    %s "";' % static_re)
             for pat in skips[:50]:
-                # map 正则里不能出现裸 " 与 ;, 非法则跳过(设置接口已校验)
-                if '"' in pat or ';' in pat or len(pat) > 200:
+                # map 正则里不能出现裸引号/分号/花括号/空白, 非法则跳过(设置接口已校验)
+                if '"' in pat or ';' in pat or '{' in pat or '}' in pat or \
+                        len(pat) > 200 or re.search(r'\s', pat):
                     continue
                 map_lines.append('    ~*%s "";' % pat)
         if map_lines:
@@ -318,10 +447,18 @@ include %s;
                 return True
         return False
 
-    def deploy_site(self, site, on=True, mode=None, reload=True, verify=True):
-        """为站点生成/移除 WAF include 配置 (Nginx + Apache 双联动)"""
+    def deploy_site(self, site, on=True, mode=None, reload=True, verify=True, ctx=None, history=True):
+        """为站点生成/移除 WAF include 配置 (Nginx + Apache 双联动)
+
+        失败时恢复该站点 vhost 与生成的站点配置(避免坏配置留在磁盘, 后续 reload 失败)。
+        """
         with self._mu:
-            self.save_site_conf(site, {'on': on, 'mode': mode or Conf.get('mode')})
+            cur = self.get_site_conf(site)
+            # 关闭站点时保留其自定义模式, 避免重新开启后模式丢失
+            new_mode = mode or cur.get('mode') or Conf.get('mode')
+            self.save_site_conf(site, {'on': on, 'mode': new_mode})
+            if ctx is None:
+                ctx = self._build_ctx()
             active = on and Conf.get('waf_on', True)
             done, errors = [], []
             # ---- Nginx ----
@@ -329,41 +466,46 @@ include %s;
             if nd:
                 cf = os.path.join(nd, site + '.conf')
                 if os.path.exists(cf):
+                    gen = os.path.join(NG_DIR, site + '.conf')
+                    snap = self._snapshot([gen, cf])
                     try:
-                        conf = self._gen_nginx_site(site, mode or Conf.get('mode')) if active \
+                        conf = self._gen_nginx_site(site, new_mode, ctx=ctx) if active \
                             else self._empty_site(site, 'nginx')
-                        F.write_file(os.path.join(NG_DIR, site + '.conf'), conf)
+                        F.write_file(gen, conf)
                         text = self._strip_marks(F.read_file(cf))
                         if active:
-                            inc = self._marker('include %s;\n' % os.path.join(NG_DIR, site + '.conf'))
+                            inc = self._marker('include %s;\n' % gen)
                             # 在每个 server{ 之后插入 (兼容多 server 块 / 泛域名 / 无空格写法)
                             hits = len(SERVER_OPEN_RE.findall(text))
                             if not hits:
                                 raise RuntimeError('未找到 server{} 块, 无法注入 WAF')
                             text = SERVER_OPEN_RE.sub(lambda m: m.group(0) + '\n' + inc, text)
-                        self._safe_write(cf, text, 'nginx', verify=verify)
+                        self._safe_write(cf, text, 'nginx', verify=verify, extra_restore=snap)
                         done.append('nginx')
                     except Exception as e:
+                        self._restore_snapshot(snap)
                         errors.append('nginx: %s' % e)
             # ---- Apache ----
             ad = WebServer.apache_vhost_dir()
             if ad:
                 cf = os.path.join(ad, site + '.conf')
                 if os.path.exists(cf):
+                    gen = os.path.join(AP_DIR, site + '.conf')
+                    snap = self._snapshot([gen, cf])
                     try:
-                        conf = self._gen_apache_site(site, mode or Conf.get('mode')) if active \
+                        conf = self._gen_apache_site(site, new_mode, ctx=ctx) if active \
                             else self._empty_site(site, 'apache')
-                        F.write_file(os.path.join(AP_DIR, site + '.conf'), conf)
+                        F.write_file(gen, conf)
                         text = self._strip_marks(F.read_file(cf))
                         if active:
-                            inc = self._marker('IncludeOptional %s\n' %
-                                               os.path.join(AP_DIR, site + '.conf'))
+                            inc = self._marker('IncludeOptional %s\n' % gen)
                             if not VHOST_OPEN_RE.search(text):
                                 raise RuntimeError('未找到 <VirtualHost> 块, 无法注入 WAF')
                             text = VHOST_OPEN_RE.sub(lambda m: m.group(0) + '\n' + inc, text, count=1)
-                        self._safe_write(cf, text, 'apache', verify=verify)
+                        self._safe_write(cf, text, 'apache', verify=verify, extra_restore=snap)
                         done.append('apache')
                     except Exception as e:
+                        self._restore_snapshot(snap)
                         errors.append('apache: %s' % e)
             if not done:
                 self._record_site(site, {'ok': False, 'web': done,
@@ -371,20 +513,30 @@ include %s;
                 raise RuntimeError('站点[%s]配置下发失败: %s' %
                                    (site, '; '.join(errors) or '未找到 Nginx/Apache 站点配置'))
             if reload:
-                WebServer.reload('nginx') if 'nginx' in done else None
-                WebServer.reload('apache') if 'apache' in done else None
+                try:
+                    WebServer.invalidate_test_cache()
+                except Exception:
+                    pass
+                if 'nginx' in done:
+                    WebServer.reload('nginx')
+                if 'apache' in done:
+                    WebServer.reload('apache')
             self._record_site(site, {'ok': not errors, 'web': done, 'errors': errors})
             Conf.audit('deploy_site', '%s on=%s web=%s err=%s' %
                        (site, on, ','.join(done), '; '.join(errors)))
+            if not errors and history:
+                self._save_waf_history('site:%s' % site)
             return {'site': site, 'web': done, 'errors': errors}
 
     def _empty_site(self, site, web):
         return '#BTFW-BEGIN (防火墙已停用, 站点 %s / %s)\n#BTFW-END\n' % (site, web)
 
-    def _gen_nginx_site(self, site, mode):
-        s = Conf.get()
+    def _gen_nginx_site(self, site, mode, ctx=None):
+        if ctx is None:
+            ctx = self._build_ctx()
+        s = ctx['s']
         cc, lr = s.get('cc', {}), s.get('limit_req', {})
-        p = F.read_json(os.path.join(PLUGIN_DIR, 'rules', 'nginx_patterns.json'), {}) or {}
+        p = ctx['patterns']
         ret = s.get('block_return', 403)
         q = lambda k, d: json.dumps(p.get(k, d))    # 保留引号并转义, 供 nginx 正则字面量使用
         lines = [
@@ -397,7 +549,7 @@ include %s;
                             'limit_conn btfw_conn %d;' % int(lr.get('conn', 30)),
                             '# CC阈值: %d req / %ds, 超限返回429' % (cc.get('limit', 120), cc.get('time', 60))]
         if mode != 'loose':
-            for z in self.freq_plan():
+            for z in ctx['freq']:
                 limit_lines.append('limit_req zone=%s burst=%d nodelay;' % (z['zone'], z['burst']))
                 limit_lines.append('# 频率规则: %s -> %s 突发 %d' %
                                    (z['name'] or z['pattern'], z['rate'], z['burst']))
@@ -416,7 +568,7 @@ include %s;
             'if ($request_uri ~* %s) { return %d; }' % (q('xss', '(<script|onerror\\s*=|javascript:)'), ret),
         ]
         # 规则库全量下发: 所有"启用 + 拦截"规则(含用户新增/杀毒自动生成), 与日志分析口径一致
-        items, skipped = self.collect_deploy_rules()
+        items, skipped = ctx['items'], ctx['skipped']
         if items:
             lines.append('# ---- 规则库下发: %d 条 (规则库页启停即生效)' % len(items))
             for it in items:
@@ -479,10 +631,11 @@ include %s;
                 break
         return out
 
-    def _gen_apache_site(self, site, mode):
+    def _gen_apache_site(self, site, mode, ctx=None):
         """Apache 站点级: mod_rewrite 拦截 + mod_authz_core IP封禁 + 木马文件禁止访问"""
-        s = Conf.get()
-        p = F.read_json(os.path.join(PLUGIN_DIR, 'rules', 'nginx_patterns.json'), {}) or {}
+        if ctx is None:
+            ctx = self._build_ctx()
+        p = ctx['patterns']
         conds = [
             ('%{REQUEST_URI}', p.get('sqli_scan', '(union.*select|\\.\\./|\\.env|\\.git)')),
             ('%{QUERY_STRING}', p.get('sqli_scan', '(union.*select|\\.\\./|\\.env|\\.git)')),
@@ -492,7 +645,7 @@ include %s;
         ]
         # 规则库全量下发(与 Nginx 侧一致), 数量受 APACHE_COND_LIMIT 约束
         seen = set((v, pat) for v, pat in conds)
-        items, _skipped = self.collect_deploy_rules()
+        items, _skipped = ctx['items'], ctx['skipped']
         for it in items:
             for var in APACHE_RULE_VARS.get(it['type'], []):
                 if (var, it['pattern']) in seen:
@@ -563,25 +716,29 @@ include %s;
         apath = os.path.join(ad, site + '.conf') if ad else ''
         ntext = F.read_file(npath) if npath else ''
         atext = F.read_file(apath) if apath else ''
+        ctx = self._build_ctx()
         return {
             'site': site, 'mode': mode, 'active': active,
             'site_on': bool(c.get('on', False)), 'waf_on': Conf.get('waf_on', True),
-            'freq_rules': len(self.freq_plan()),
+            'freq_rules': len(ctx['freq']),
             'nginx': {
                 'path': npath, 'exists': bool(npath and os.path.exists(npath)),
                 'injected': '#BTFW-BEGIN' in ntext,
-                'conf': self._gen_nginx_site(site, mode) if active else self._empty_site(site, 'nginx'),
+                'conf': self._gen_nginx_site(site, mode, ctx=ctx) if active
+                else self._empty_site(site, 'nginx'),
             },
             'apache': {
                 'path': apath, 'exists': bool(apath and os.path.exists(apath)),
                 'injected': '#BTFW-BEGIN' in atext,
-                'conf': self._gen_apache_site(site, mode) if active else self._empty_site(site, 'apache'),
+                'conf': self._gen_apache_site(site, mode, ctx=ctx) if active
+                else self._empty_site(site, 'apache'),
             },
         }
 
     def deploy_report(self):
-        """最近一次下发结果 + 各站点最近一次下发状态"""
+        """最近一次下发结果 + 各站点最近一次下发状态(语法校验结果带 30 秒缓存)"""
         nc = WebServer.nginx_conf()
+        ac = WebServer.apache_conf()
         sites = F.read_json(os.path.join(PLUGIN_ROOT, 'tmp', 'deploy_sites.json'), {}) or {}
         rows = []
         for name, v in sites.items():
@@ -593,6 +750,7 @@ include %s;
             'sites': rows[:50],
             'global_injected': '#BTFW-BEGIN' in F.read_file(nc or ''),
             'nginx_test': WebServer.test_config('nginx') if nc else None,
+            'apache_test': WebServer.test_config('apache') if ac else None,
             'freq_rules': len(self.freq_plan()),
         }
 
@@ -601,105 +759,146 @@ include %s;
 
         只处理显式配置过的站点(.sites.json 有记录)或历史已注入的站点,
         绝不给从未开启防护的站点隐式注入配置(旧版本会给全部站点开启, 属变更事故)。
+        全部写完后统一校验; 校验失败则恢复本次改动前的全部文件(生成配置/vhost/名单)。
         """
-        confs = self._sites_conf()
-        # 频率规则/限速豁免变化会影响全局 zone 定义, 批量下发前刷新全局文件(只写文件, 不改主配置)
-        try:
-            self._write_nginx_global()
-        except Exception:
-            pass
-        ok, fail, skipped = [], [], []
-        changed = set()
-        for s in WebServer.get_sites():
-            name = s['name']
-            if name not in confs and not self._site_injected(name) and not self._site_has_include(name):
-                skipped.append(name)
-                continue
-            c = confs.get(name, {'on': False, 'mode': None})
+        with self._mu:
+            confs = self._sites_conf()
+            snap = self._snapshot(self._deploy_state_paths())
             try:
-                # verify=False: 批量场景下逐站点执行 nginx -t 太慢, 全部写完后统一校验一次
-                r = self.deploy_site(name, bool(c.get('on', False)), c.get('mode'),
-                                     reload=False, verify=False)
-                changed.update(r.get('web') or [])
-                ok.append(name)
-            except Exception as e:
-                fail.append({'site': name, 'error': str(e)})
-        # 全部站点写完后统一校验 + reload, 避免每站点重复 reload
-        for web in ('nginx', 'apache'):
-            if web in changed:
-                if WebServer.test_config(web) is False:
-                    fail.append({'site': '*', 'error': '%s 配置校验失败, 未执行 reload(原配置仍在生效, '
-                                                       '备份见 backup/conf)' % web})
-                    continue
-                WebServer.reload(web)
-        return {'ok': ok, 'fail': fail, 'skipped': skipped}
+                # 频率规则/限速豁免变化会影响全局 zone 定义, 批量下发前刷新全局文件(只写文件, 不改主配置)
+                try:
+                    self._write_nginx_global()
+                except Exception:
+                    pass
+                ctx = self._build_ctx()
+                ok, fail, skipped = [], [], []
+                changed = set()
+                for s in WebServer.get_sites():
+                    name = s['name']
+                    if name not in confs and not self._site_injected(name) and not self._site_has_include(name):
+                        skipped.append(name)
+                        continue
+                    c = confs.get(name, {'on': False, 'mode': None})
+                    try:
+                        # verify=False: 批量场景下逐站点执行 nginx -t 太慢, 全部写完后统一校验一次
+                        r = self.deploy_site(name, bool(c.get('on', False)), c.get('mode'),
+                                             reload=False, verify=False, ctx=ctx, history=False)
+                        changed.update(r.get('web') or [])
+                        ok.append(name)
+                    except Exception as e:
+                        fail.append({'site': name, 'error': str(e)})
+                # 全部站点写完后统一校验 + reload; 失败恢复全部文件, 避免坏配置留在磁盘
+                for web in ('nginx', 'apache'):
+                    if web in changed:
+                        try:
+                            WebServer.invalidate_test_cache()
+                        except Exception:
+                            pass
+                        if WebServer.test_config(web) is False:
+                            self._restore_snapshot(snap)
+                            fail.append({'site': '*', 'error': '%s 配置校验失败, 已自动恢复下发前配置(备份见 backup/conf)' % web})
+                            ok = []
+                            break
+                        WebServer.reload(web)
+                if ok:
+                    self._save_waf_history('all-sites')
+                return {'ok': ok, 'fail': fail, 'skipped': skipped, 'rolled_back': not ok and bool(changed)}
+            except Exception:
+                self._restore_snapshot(snap)
+                raise
 
     def deploy_sites(self, sites, on=True, mode=None):
         """批量下发指定站点(站点防护页多选): 逐站点写配置, 最后统一校验 + reload 一次"""
-        try:
-            self._write_nginx_global()
-        except Exception:
-            pass
-        ok, fail = [], []
-        changed = set()
-        for name in sites or []:
+        with self._mu:
+            snap = self._snapshot(self._deploy_state_paths())
             try:
-                r = self.deploy_site(name, on=on, mode=mode, reload=False, verify=False)
-                changed.update(r.get('web') or [])
-                ok.append(name)
-            except Exception as e:
-                fail.append({'site': name, 'error': str(e)})
-        for web in ('nginx', 'apache'):
-            if web in changed:
-                if WebServer.test_config(web) is False:
-                    fail.append({'site': '*', 'error': '%s 配置校验失败, 未执行 reload(原配置仍在生效)' % web})
-                    continue
-                WebServer.reload(web)
-        Conf.audit('deploy_sites', 'on=%s n=%d' % (on, len(ok)))
-        return {'ok': ok, 'fail': fail}
+                try:
+                    self._write_nginx_global()
+                except Exception:
+                    pass
+                ctx = self._build_ctx()
+                ok, fail = [], []
+                changed = set()
+                for name in sites or []:
+                    try:
+                        r = self.deploy_site(name, on=on, mode=mode, reload=False,
+                                             verify=False, ctx=ctx, history=False)
+                        changed.update(r.get('web') or [])
+                        ok.append(name)
+                    except Exception as e:
+                        fail.append({'site': name, 'error': str(e)})
+                for web in ('nginx', 'apache'):
+                    if web in changed:
+                        try:
+                            WebServer.invalidate_test_cache()
+                        except Exception:
+                            pass
+                        if WebServer.test_config(web) is False:
+                            self._restore_snapshot(snap)
+                            fail.append({'site': '*', 'error': '%s 配置校验失败, 已自动恢复下发前配置' % web})
+                            ok = []
+                            break
+                        WebServer.reload(web)
+                Conf.audit('deploy_sites', 'on=%s n=%d' % (on, len(ok)))
+                if ok:
+                    self._save_waf_history('batch-sites')
+                return {'ok': ok, 'fail': fail, 'rolled_back': not ok and bool(changed)}
+            except Exception:
+                self._restore_snapshot(snap)
+                raise
 
     def enable_all(self, on):
         """真正的一键启停: 只重写已 include 的站点 conf(不动用户 vhost), 失败自动回滚"""
         with self._mu:
+            snap = self._snapshot(self._deploy_state_paths())
+            old_waf_on = Conf.get('waf_on', True)
             Conf.set({'waf_on': on})
-            self.sync_blacklist_map()
-            try:
-                self._write_nginx_global()
-            except Exception:
-                pass
             changed = []
-            for f in os.listdir(NG_DIR):
-                if f.endswith('.conf'):
-                    site = f[:-5]
-                    c = self.get_site_conf(site)
-                    active = on and c.get('on', False)
-                    F.write_file(os.path.join(NG_DIR, f),
-                                 self._gen_nginx_site(site, c.get('mode') or Conf.get('mode'))
-                                 if active else self._empty_site(site, 'nginx'))
-                    changed.append(site)
-            for f in os.listdir(AP_DIR):
-                if f.endswith('.conf'):
-                    site = f[:-5]
-                    c = self.get_site_conf(site)
-                    active = on and c.get('on', False)
-                    F.write_file(os.path.join(AP_DIR, f),
-                                 self._gen_apache_site(site, c.get('mode') or Conf.get('mode'))
-                                 if active else self._empty_site(site, 'apache'))
-            # 校验并 reload
-            for web in ('nginx', 'apache'):
-                present = bool(WebServer.nginx_conf()) if web == 'nginx' else bool(WebServer.apache_conf())
-                if present:
-                    ok = WebServer.test_config(web)
-                    if ok is False:
-                        # 回滚本次生成(Nginx 与 Apache 都要回滚, 旧版本只回滚了 Nginx)
-                        for site in changed:
-                            self.enable_all_rollback(not on, site)
-                        Conf.set({'waf_on': not on})
-                        self.sync_blacklist_map()
-                        raise RuntimeError('%s 配置校验失败, 一键启停已自动回滚' % web)
-                    WebServer.reload(web)
+            try:
+                self.sync_blacklist_map()
+                try:
+                    self._write_nginx_global()
+                except Exception:
+                    pass
+                ctx = self._build_ctx()
+                for f in os.listdir(NG_DIR):
+                    if f.endswith('.conf'):
+                        site = f[:-5]
+                        c = self.get_site_conf(site)
+                        active = on and c.get('on', False)
+                        F.write_file(os.path.join(NG_DIR, f),
+                                     self._gen_nginx_site(site, c.get('mode') or Conf.get('mode'), ctx=ctx)
+                                     if active else self._empty_site(site, 'nginx'))
+                        changed.append(site)
+                for f in os.listdir(AP_DIR):
+                    if f.endswith('.conf'):
+                        site = f[:-5]
+                        c = self.get_site_conf(site)
+                        active = on and c.get('on', False)
+                        F.write_file(os.path.join(AP_DIR, f),
+                                     self._gen_apache_site(site, c.get('mode') or Conf.get('mode'), ctx=ctx)
+                                     if active else self._empty_site(site, 'apache'))
+                # 校验并 reload; 失败恢复全部生成文件/名单/站点开关
+                for web in ('nginx', 'apache'):
+                    present = bool(WebServer.nginx_conf()) if web == 'nginx' else bool(WebServer.apache_conf())
+                    if present:
+                        try:
+                            WebServer.invalidate_test_cache()
+                        except Exception:
+                            pass
+                        if WebServer.test_config(web) is False:
+                            self._restore_snapshot(snap)
+                            Conf.set({'waf_on': old_waf_on})
+                            raise RuntimeError('%s 配置校验失败, 一键启停已自动回滚' % web)
+                        WebServer.reload(web)
+            except Exception:
+                if Conf.get('waf_on', True) != old_waf_on:
+                    self._restore_snapshot(snap)
+                    Conf.set({'waf_on': old_waf_on})
+                raise
             Conf.audit('enable_all', on)
             self._record({'time': int(time.time()), 'enable': on, 'sites': len(changed)})
+            self._save_waf_history('enable' if on else 'disable')
             return {'on': on, 'sites': changed}
 
     def enable_all_rollback(self, on, site):
@@ -718,25 +917,73 @@ include %s;
 
     # ================= 黑白名单地图 =================
     def sync_blacklist_map(self):
-        """IP 白/黑名单 -> nginx allow/deny 文件（白名单在前，先匹配先生效）"""
+        """IP 白/黑名单 -> nginx allow/deny 文件（白名单在前，先匹配先生效）
+
+        - 只写入合法 IP/CIDR; 非法条目跳过并在诊断中回报(避免写入 deny :::; 这类坏配置)
+        - mode=log 的黑名单规则只记录不拦截, 不写入 deny
+        """
         lines = ['#BTFW-BEGIN 全局IP黑白名单(自动生成)', '# 格式: allow/deny IP;  (http上下文, 先匹配先生效)']
         written, skipped = 0, []
         if Conf.get('waf_on', True):
             for rtype, act in (('ip_white', 'allow'), ('ip_black', 'deny')):
                 for r in RuleEngine().get_rules(rtype):
-                    p = r.get('pattern', '')
+                    p = str(r.get('pattern', '') or '').strip()
                     if not p or not r.get('on', True):
                         continue
-                    if re.match(r'^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$', p) or \
-                            (':' in p and re.match(r'^[0-9a-fA-F:]+(/\d{1,3})?$', p)):
-                        lines.append('%s %s;' % (act, p))
-                        written += 1
-                    else:
-                        # 非常规写法: 不写入 nginx 名单, 但在诊断中回报
+                    if rtype == 'ip_black' and r.get('mode') == 'log':
+                        continue        # 仅记录的 IP 规则不写入拦截名单
+                    ok = S.valid_ip(p) or S.valid_cidr(p)
+                    if not ok:
                         skipped.append(p)
+                        continue
+                    lines.append('%s %s;' % (act, p))
+                    written += 1
+            # 地区封禁: mode=block 且内置/自定义网段表有数据时, 生成 Nginx deny 实现真正拦截
+            for r in RuleEngine().get_rules('ip_region'):
+                if not r.get('on', True) or r.get('mode') != 'block':
+                    continue
+                try:
+                    from region import get_country_cidrs
+                    cidrs = get_country_cidrs(r.get('pattern', ''))
+                except Exception:
+                    cidrs = []
+                for cidr in cidrs:
+                    if S.valid_cidr(cidr):
+                        lines.append('deny %s;  # 地区封禁 %s' % (cidr, r.get('pattern', '')))
+                        written += 1
         lines += ['allow all;', '#BTFW-END']
         F.write_file(os.path.join(GL_DIR, 'blacklist.map'), '\n'.join(lines) + '\n')
         return {'written': written, 'skipped': skipped[:50], 'skipped_count': len(skipped)}
+
+    def apply_blacklist(self, reload=True):
+        """名单变更后: 写名单 -> 校验 -> 失败恢复原名单; 成功 reload。返回 {'ok','done','map','errors'}"""
+        with self._mu:
+            path = os.path.join(GL_DIR, 'blacklist.map')
+            snap = self._snapshot([path])
+            try:
+                m = self.sync_blacklist_map()
+                try:
+                    WebServer.invalidate_test_cache()
+                except Exception:
+                    pass
+                done, errors = [], []
+                for web in ('nginx', 'apache'):
+                    try:
+                        present = bool(WebServer.nginx_conf()) if web == 'nginx' else bool(WebServer.apache_conf())
+                        if not present:
+                            continue
+                        if WebServer.test_config(web) is False:
+                            errors.append('%s 配置校验失败, 名单未生效(已恢复原名单)' % web)
+                            self._restore_snapshot(snap)
+                            continue
+                        if reload and WebServer.reload(web):
+                            done.append(web)
+                    except Exception as e:
+                        errors.append('%s: %s' % (web, e))
+                return {'ok': not errors, 'done': done, 'map': m, 'errors': errors}
+            except Exception:
+                self._restore_snapshot(snap)
+                raise
 
     # ================= 端口与协议规则 -> 系统防火墙 =================
     def sync_port_rules(self, dry_run=False):
@@ -818,6 +1065,130 @@ include %s;
                         return out
         return out
 
+    # ================= WAF 配置历史 / 一键回滚 =================
+    def _waf_history_index(self):
+        d = F.read_json(HIST_INDEX, []) or []
+        return d if isinstance(d, list) else []
+
+    def _injected_sites(self, apache=False):
+        d = WebServer.apache_vhost_dir() if apache else WebServer.nginx_vhost_dir()
+        out = []
+        if not d:
+            return out
+        try:
+            for f in os.listdir(d):
+                if f.endswith('.conf'):
+                    try:
+                        if '#BTFW-BEGIN' in F.read_file(os.path.join(d, f)):
+                            out.append(f[:-5])
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return out
+
+    def _save_waf_history(self, tag=''):
+        """每次成功下发后保存生成配置快照(保留最近 HIST_KEEP 份), 支持一键回滚"""
+        try:
+            idx = self._waf_history_index()
+            base = time.strftime('%Y%m%d%H%M%S')
+            hid, n = base, 1
+            existing = set(str(x.get('id')) for x in idx)
+            while hid in existing:
+                n += 1
+                hid = '%s_%d' % (base, n)
+            dst = os.path.join(HIST_DIR, hid)
+            if not os.path.isdir(dst):
+                os.makedirs(dst)
+            files = []
+            for d, prefix in ((NG_DIR, 'vhost'), (AP_DIR, 'apache'), (GL_DIR, 'global')):
+                if not os.path.isdir(d):
+                    continue
+                sub = os.path.join(dst, prefix)
+                if not os.path.isdir(sub):
+                    os.makedirs(sub)
+                for f in os.listdir(d):
+                    if f.endswith('.conf') or f.endswith('.map') or f == '.sites.json':
+                        src = os.path.join(d, f)
+                        if os.path.isfile(src):
+                            shutil.copyfile(src, os.path.join(sub, f))
+                            files.append(prefix + '/' + f)
+            idx.insert(0, {'id': hid, 'ts': int(time.time()), 'tag': tag, 'files': len(files)})
+            for old in idx[HIST_KEEP:]:
+                shutil.rmtree(os.path.join(HIST_DIR, str(old.get('id', ''))), ignore_errors=True)
+            F.write_json(HIST_INDEX, idx[:HIST_KEEP])
+        except Exception:
+            pass
+
+    def waf_history(self):
+        rows = []
+        for x in self._waf_history_index():
+            rows.append({'id': x.get('id'), 'ts': x.get('ts', 0), 'tag': x.get('tag', ''),
+                         'files': x.get('files', 0),
+                         'time_str': time.strftime('%Y-%m-%d %H:%M:%S',
+                                                   time.localtime(int(x.get('ts') or 0)))})
+        return rows
+
+    def waf_rollback(self, hid):
+        """回滚生成配置到指定历史快照; 校验失败自动恢复回滚前状态"""
+        with self._mu:
+            item = None
+            for x in self._waf_history_index():
+                if str(x.get('id')) == str(hid):
+                    item = x
+                    break
+            if not item:
+                raise ValueError('历史版本不存在')
+            src_dir = os.path.join(HIST_DIR, str(item['id']))
+            if not os.path.isdir(src_dir):
+                raise ValueError('历史快照文件缺失')
+            snap = self._snapshot(self._deploy_state_paths())
+            try:
+                for d in (NG_DIR, AP_DIR, GL_DIR):
+                    if not os.path.isdir(d):
+                        continue
+                    for f in os.listdir(d):
+                        if f.endswith('.conf') or f.endswith('.map') or f == '.sites.json':
+                            try:
+                                os.remove(os.path.join(d, f))
+                            except OSError:
+                                pass
+                for prefix, d in (('vhost', NG_DIR), ('apache', AP_DIR), ('global', GL_DIR)):
+                    sd = os.path.join(src_dir, prefix)
+                    if not os.path.isdir(sd):
+                        continue
+                    for f in os.listdir(sd):
+                        src = os.path.join(sd, f)
+                        if os.path.isfile(src):
+                            shutil.copyfile(src, os.path.join(d, f))
+                # 历史快照中不存在、但 vhost 仍 include 的站点: 补空配置避免 nginx 校验失败
+                for site in self._injected_sites(False):
+                    gp = os.path.join(NG_DIR, site + '.conf')
+                    if not os.path.exists(gp):
+                        F.write_file(gp, self._empty_site(site, 'nginx'))
+                for site in self._injected_sites(True):
+                    gp = os.path.join(AP_DIR, site + '.conf')
+                    if not os.path.exists(gp):
+                        F.write_file(gp, self._empty_site(site, 'apache'))
+                try:
+                    WebServer.invalidate_test_cache()
+                except Exception:
+                    pass
+                for web in ('nginx', 'apache'):
+                    present = bool(WebServer.nginx_conf()) if web == 'nginx' else bool(WebServer.apache_conf())
+                    if present and WebServer.test_config(web) is False:
+                        raise RuntimeError('%s 配置校验失败, 已恢复回滚前状态' % web)
+                for web in ('nginx', 'apache'):
+                    present = bool(WebServer.nginx_conf()) if web == 'nginx' else bool(WebServer.apache_conf())
+                    if present:
+                        WebServer.reload(web)
+                Conf.audit('waf_rollback', str(hid))
+                self._record({'time': int(time.time()), 'rollback': hid})
+                return {'ok': True, 'id': hid, 'tag': item.get('tag', '')}
+            except Exception:
+                self._restore_snapshot(snap)
+                raise
+
     # ================= 状态 =================
     def status(self):
         nc, ac = WebServer.nginx_conf(), WebServer.apache_conf()
@@ -832,14 +1203,18 @@ include %s;
             freq_n = len(self.freq_plan())
         except Exception:
             freq_n = 0
+        # 复用 deploy_report 的校验结果(带 30 秒缓存), 避免每次轮询重复 fork nginx -t
         try:
-            site_err = [x for x in (self.deploy_report().get('sites') or []) if not x.get('ok')]
+            rep = self.deploy_report()
+            site_err = [x for x in (rep.get('sites') or []) if not x.get('ok')]
+            nginx_test = rep.get('nginx_test')
+            apache_test = rep.get('apache_test')
         except Exception:
-            site_err = []
+            site_err, nginx_test, apache_test = [], None, None
         return {
             'nginx': bool(nc), 'apache': bool(ac),
-            'nginx_test': WebServer.test_config('nginx') if nc else None,
-            'apache_test': WebServer.test_config('apache') if ac else None,
+            'nginx_test': nginx_test,
+            'apache_test': apache_test,
             'global_injected': '#BTFW-BEGIN' in F.read_file(nc or ''),
             'nginx_sites': n_sites, 'apache_sites': a_sites,
             'port_enforce': Conf.get('port_enforce', False),

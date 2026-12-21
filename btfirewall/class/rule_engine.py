@@ -21,11 +21,50 @@ class RuleEngine(object):
 
     # ---------- 存储 ----------
     def _load(self):
-        rules = F.read_json(RULE_PATH)
-        if not rules:
+        rules = None
+        corrupt = False
+        if os.path.exists(RULE_PATH):
+            try:
+                with open(RULE_PATH, 'rb') as fp:
+                    rules = json.loads(fp.read().decode('utf-8'))
+            except Exception:
+                rules = None
+                corrupt = True
+        if corrupt:
+            # 规则文件损坏: 保留坏文件副本, 优先从最近版本快照恢复, 避免静默清空全部规则
+            try:
+                bad = RULE_PATH + '.corrupt.%s' % time.strftime('%Y%m%d%H%M%S')
+                with open(RULE_PATH, 'rb') as src, open(bad, 'wb') as dst:
+                    dst.write(src.read())
+            except Exception:
+                pass
+            restored = None
+            try:
+                row = DB.execute('SELECT rules FROM rule_version ORDER BY id DESC LIMIT 1',
+                                 fetch='one')
+                if row and row.get('rules'):
+                    cand = json.loads(row['rules'])
+                    if isinstance(cand, dict) and any(isinstance(v, list) for v in cand.values()):
+                        restored = cand
+            except Exception:
+                restored = None
+            if restored is None:
+                try:
+                    restored = F.read_json(os.path.join(PLUGIN_DIR, 'rules', 'default_rules.json'))
+                except Exception:
+                    restored = None
+            rules = restored or {t: [] for t in RULE_TYPES}
+            try:
+                F.write_json(RULE_PATH, rules)
+                Conf.audit('rules_corrupt_recover', '从快照/默认规则恢复')
+            except Exception:
+                pass
+        if not isinstance(rules, dict) or not rules:
             rules = {t: [] for t in RULE_TYPES}
         for t in RULE_TYPES:
             rules.setdefault(t, [])
+            if not isinstance(rules.get(t), list):
+                rules[t] = []
         return rules
 
     def _save(self, rules):
@@ -47,8 +86,8 @@ class RuleEngine(object):
     def compile_runtime(self):
         with self._mu:
             rules = self._load()
-            compiled = {'regex': {}, 'ips': {'black': set(), 'white': set()},
-                        'cidr': [], 'regions': [], 'port': [], 'freq': []}
+            compiled = {'regex': {}, 'ips': {'black': set(), 'white': set(), 'black_log': set()},
+                        'cidr': [], 'cidr_log': [], 'cidr_white': [], 'regions': [], 'port': [], 'freq': []}
             for t in ('url', 'ua', 'referer', 'sqli', 'xss', 'upload',
                       'trojan', 'bot', 'path_scan'):
                 lst = []
@@ -60,6 +99,7 @@ class RuleEngine(object):
                         continue
                     try:
                         lst.append({'id': r['id'], 'name': r.get('name', ''),
+                                    'pattern': pat,
                                     're': re.compile(pat, re.I), 'level': r.get('level', 'high'),
                                     'mode': r.get('mode', 'block')})
                     except Exception:
@@ -68,17 +108,34 @@ class RuleEngine(object):
             for r in rules.get('ip_black', []):
                 if not r.get('on', True):
                     continue        # 界面关掉的名单不应继续参与日志命中(与 Nginx 侧保持一致)
-                if '/' in r.get('pattern', ''):
-                    compiled['cidr'].append(r['pattern'])
+                pat = r.get('pattern', '')
+                if not (S.valid_ip(pat) or S.valid_cidr(pat) or ':' in pat):
+                    continue
+                is_log = r.get('mode') == 'log'      # mode=log: 仅记录, 不参与拦截
+                if '/' in pat:
+                    if ':' in pat:
+                        continue
+                    (compiled['cidr_log'] if is_log else compiled['cidr']).append(pat)
+                elif ':' in pat:
+                    if S.valid_ip(pat):
+                        compiled['ips']['black_log' if is_log else 'black'].add(pat)
                 else:
-                    compiled['ips']['black'].add(r['pattern'])
+                    compiled['ips']['black_log' if is_log else 'black'].add(pat)
             for r in rules.get('ip_white', []):
                 if not r.get('on', True):
                     continue
-                if '/' in r.get('pattern', ''):
-                    compiled['cidr_white'] = compiled.get('cidr_white', []) + [r['pattern']]
+                pat = r.get('pattern', '')
+                if not (S.valid_ip(pat) or S.valid_cidr(pat) or ':' in pat):
+                    continue
+                if '/' in pat:
+                    if ':' in pat:
+                        continue
+                    compiled['cidr_white'].append(pat)
+                elif ':' in pat:
+                    if S.valid_ip(pat):
+                        compiled['ips']['white'].add(pat)
                 else:
-                    compiled['ips']['white'].add(r['pattern'])
+                    compiled['ips']['white'].add(pat)
             compiled['regions'] = [r for r in rules.get('ip_region', []) if r.get('on', True)]
             compiled['port'] = [r for r in rules.get('port_proto', []) if r.get('on', True)]
             compiled['freq'] = [r for r in rules.get('freq', []) if r.get('on', True)]
@@ -178,6 +235,17 @@ class RuleEngine(object):
             if not S.valid_regexp(pattern):
                 raise ValueError('非法的正则表达式(长度<=512 且不能有嵌套量词): %s' % pattern[:64])
             return pattern
+        if rule_type == 'port_proto':
+            if not re.match(r'^\d{1,5}/(TCP|UDP|ALL)$', pattern, re.I):
+                raise ValueError('端口规则格式应为 3306/TCP 或 6379/UDP')
+            port = int(pattern.split('/')[0])
+            if port < 1 or port > 65535:
+                raise ValueError('端口需在 1~65535 之间')
+            return '%d/%s' % (port, pattern.split('/')[1].upper())
+        if rule_type == 'ip_region':
+            if not re.match(r'^[A-Za-z]{2}$', pattern):
+                raise ValueError('地区规则应为两位国家代码，如 CN / US')
+            return pattern.upper()
         if len(pattern) > 512:
             raise ValueError('规则内容过长(<=512): %s' % pattern[:64])
         return pattern
@@ -207,6 +275,12 @@ class RuleEngine(object):
                  expire_at=0, rate='', burst=0):
         assert rule_type in RULE_TYPES, 'unknown rule type'
         pattern = self._normalize_pattern(rule_type, pattern)
+        if level not in ('low', 'medium', 'high', 'critical'):
+            level = 'high'
+        if mode not in ('block', 'log', 'allow'):
+            mode = 'block'
+        if rule_type in ('ip_black', 'ip_white') and mode not in ('block', 'log'):
+            mode = 'block'
         extra = {}
         if rule_type == 'freq':
             extra = {'rate': self.normalize_rate(rate), 'burst': self.normalize_burst(burst)}
@@ -312,8 +386,19 @@ class RuleEngine(object):
 
     def update_rule(self, rule_type, rid, kv):
         # 编辑规则同样需要校验: 非法内容会写进 Nginx 配置, 导致下发失败并整站回滚
+        if rule_type not in RULE_TYPES:
+            raise ValueError('未知规则类型')
         if 'pattern' in kv:
             kv['pattern'] = self._normalize_pattern(rule_type, kv['pattern'])
+        if 'level' in kv and kv['level'] not in ('low', 'medium', 'high', 'critical'):
+            raise ValueError('无效的级别: %s' % kv['level'])
+        if 'mode' in kv:
+            if kv['mode'] not in ('block', 'log', 'allow'):
+                raise ValueError('无效的动作: %s' % kv['mode'])
+            if rule_type in ('ip_black', 'ip_white') and kv['mode'] not in ('block', 'log'):
+                kv['mode'] = 'block'
+        if 'on' in kv:
+            kv['on'] = bool(kv['on'])
         if rule_type == 'freq':
             if 'rate' in kv:
                 kv['rate'] = self.normalize_rate(kv['rate'])
@@ -324,6 +409,10 @@ class RuleEngine(object):
             hit = None
             for r in rules[rule_type]:
                 if r['id'] == rid:
+                    if 'pattern' in kv and kv['pattern'] != r.get('pattern'):
+                        for other in rules[rule_type]:
+                            if other is not r and other.get('pattern') == kv['pattern']:
+                                raise ValueError('规则内容已存在')
                     for k in ('name', 'pattern', 'level', 'mode', 'on', 'note', 'rate', 'burst'):
                         if k in kv and (k in ('rate', 'burst') and rule_type != 'freq'):
                             continue
@@ -333,7 +422,7 @@ class RuleEngine(object):
             if not hit:
                 raise ValueError('规则不存在')
             self._save(rules)
-        Conf.audit('update_rule', '%s %s %s' % (rule_type, rid, kv))
+        Conf.audit('update_rule', '%s %s %s' % (rule_type, rid, str(kv)[:200]))
         return True
 
     # ---------- 导入导出 / 备份恢复 ----------
@@ -344,30 +433,59 @@ class RuleEngine(object):
         return data
 
     def import_rules(self, data, mode='merge'):
-        """mode: merge=合并(跳过重复) / cover=覆盖"""
-        if not isinstance(data, dict) or 'rules' not in data:
+        """mode: merge=合并(跳过重复) / cover=覆盖; 逐条做合法性校验与字段白名单"""
+        if not isinstance(data, dict) or 'rules' not in data or not isinstance(data.get('rules'), dict):
             raise ValueError('无效的规则文件')
         with self._mu:
-            rules = self._backup_snapshot('import')
+            self._backup_snapshot('import')
             if mode == 'cover':
                 new = {t: [] for t in RULE_TYPES}
             else:
                 new = self._load()
+            used_ids = set(x.get('id') for t in RULE_TYPES for x in new.get(t, []))
+            imported, skipped = 0, 0
             for t in RULE_TYPES:
                 for r in data['rules'].get(t, []):
                     if not isinstance(r, dict) or 'pattern' not in r:
+                        skipped += 1
                         continue
-                    if any(x['pattern'] == r['pattern'] for x in new[t]):
+                    try:
+                        pat = self._normalize_pattern(t, r.get('pattern'))
+                    except ValueError:
+                        skipped += 1
                         continue
-                    if t in ('ip_black', 'ip_white') and not (S.valid_ip(r['pattern']) or S.valid_cidr(r['pattern'])):
+                    if any(x.get('pattern') == pat for x in new[t]):
                         continue
-                    r.setdefault('id', 'r_%s_%s' % (t[:4], hashlib_id(str(r['pattern']))[:8]))
-                    r.setdefault('on', True)
-                    r.setdefault('source', 'import')
-                    new[t].append(r)
+                    rid = str(r.get('id') or '')
+                    if not rid or rid in used_ids:
+                        rid = 'r_%s_%s' % (t[:4], hashlib_id(pat + str(len(used_ids)))[:8])
+                    used_ids.add(rid)
+                    item = {
+                        'id': rid, 'name': str(r.get('name') or pat[:32])[:120],
+                        'pattern': pat,
+                        'level': r.get('level') if r.get('level') in ('low', 'medium', 'high', 'critical') else 'high',
+                        'mode': r.get('mode') if r.get('mode') in ('block', 'log', 'allow') else 'block',
+                        'note': str(r.get('note') or '')[:200],
+                        'source': str(r.get('source') or 'import')[:32],
+                        'on': bool(r.get('on', True)),
+                        'ctime': int(r.get('ctime') or time.time()),
+                        'expire_at': int(r.get('expire_at') or 0),
+                        'hits': int(r.get('hits') or 0), 'fp': int(r.get('fp') or 0)
+                    }
+                    if t in ('ip_black', 'ip_white') and item['mode'] not in ('block', 'log'):
+                        item['mode'] = 'block'
+                    if t == 'freq':
+                        try:
+                            item['rate'] = self.normalize_rate(r.get('rate'))
+                            item['burst'] = self.normalize_burst(r.get('burst'))
+                        except ValueError:
+                            skipped += 1
+                            continue
+                    new[t].append(item)
+                    imported += 1
             self._save(new)
-        Conf.audit('import_rules', mode)
-        return True
+        Conf.audit('import_rules', '%s imported=%d skipped=%d' % (mode, imported, skipped))
+        return {'imported': imported, 'skipped': skipped}
 
     def _backup_snapshot(self, tag):
         DB.execute('INSERT INTO rule_version(ts,tag,summary,rules,active) VALUES(?,?,?,?,0)',
@@ -392,44 +510,74 @@ class RuleEngine(object):
         return {'versions': rows, 'files': files}
 
     def restore(self, version_id=None, file=None):
+        """恢复规则: file=备份文件名; version_id 为空时自动取最近一个 stable 快照(再退化为最近快照)"""
         with self._mu:
             if file:
-                data = F.read_json(os.path.join(PLUGIN_ROOT, 'backup', file))
-                if not data:
+                name = os.path.basename(str(file))
+                data = F.read_json(os.path.join(PLUGIN_ROOT, 'backup', name))
+                if not data or not isinstance(data.get('rules'), dict):
                     raise ValueError('备份文件无效')
                 self._backup_snapshot('before-restore')
                 F.write_json(RULE_PATH, data['rules'])
                 self.compile_runtime()
+                vid, tag = 0, 'file'
             else:
-                row = DB.execute('SELECT rules FROM rule_version WHERE id=?', (version_id,), fetch='one')
+                row = None
+                if version_id is not None:
+                    row = DB.execute('SELECT id,tag,rules FROM rule_version WHERE id=?',
+                                     (version_id,), fetch='one')
+                else:
+                    row = DB.execute("SELECT id,tag,rules FROM rule_version WHERE tag='stable' "
+                                     'ORDER BY id DESC LIMIT 1', fetch='one')
+                    if row is None:
+                        row = DB.execute('SELECT id,tag,rules FROM rule_version ORDER BY id DESC LIMIT 1',
+                                         fetch='one')
                 if not row:
-                    raise ValueError('版本不存在')
+                    raise ValueError('版本不存在' if version_id is not None else '还没有可回滚的规则快照')
+                cand = json.loads(row['rules'])
+                if not isinstance(cand, dict):
+                    raise ValueError('版本内容无效')
                 self._backup_snapshot('before-rollback')
-                F.write_json(RULE_PATH, json.loads(row['rules']))
+                F.write_json(RULE_PATH, cand)
                 self.compile_runtime()
-        Conf.audit('restore_rules', str(version_id or file))
-        return True
+                vid, tag = row['id'], row.get('tag') or ''
+        Conf.audit('restore_rules', str(version_id if version_id is not None else (file or ('latest:' + str(vid)))))
+        return {'ok': True, 'version_id': vid, 'tag': tag}
+
+    def _find_rule(self, rules, rule_type, rid):
+        lst = rules.get(rule_type, [])
+        for r in lst:
+            if r['id'] == rid:
+                return r
+        if rid:
+            for r in lst:
+                if r.get('name') == rid:
+                    return r
+        return None
 
     def mark_hit(self, rule_type, rid, fp=False):
         """规则命中/误报计数（供效果评估）; rid 支持规则ID或名称(兼容历史日志)"""
         with self._mu:
             rules = self._load()
-            lst = rules.get(rule_type, [])
-            target = None
-            for r in lst:
-                if r['id'] == rid:
-                    target = r
-                    break
-            if target is None and rid:
-                for r in lst:
-                    if r.get('name') == rid:
-                        target = r
-                        break
+            target = self._find_rule(rules, rule_type, rid)
             if target is None:
                 return False
             target['hits'] = target.get('hits', 0) + 1
             if fp:
                 target['fp'] = target.get('fp', 0) + 1
+            F.write_json(RULE_PATH, rules)
+        return True
+
+    def adjust_fp(self, rule_type, rid, delta):
+        """调整规则误报计数(撤销误报时 -1), 不低于 0"""
+        if not delta:
+            return False
+        with self._mu:
+            rules = self._load()
+            target = self._find_rule(rules, rule_type, rid)
+            if target is None:
+                return False
+            target['fp'] = max(0, int(target.get('fp', 0)) + int(delta))
             F.write_json(RULE_PATH, rules)
         return True
 

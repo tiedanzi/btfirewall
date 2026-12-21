@@ -2,7 +2,7 @@
     "title": "智御防火墙",
     "name": "btfirewall",
     "ps": "智能网站防火墙（WAF）：IP黑白名单/地区封禁、CC与暴力破解防护、SQL注入/XSS/木马检测、攻击日志与告警、基于日志的规则自学习与自动调优回滚。",
-    "versions": "1.6.2",
+    "versions": "1.7.0",
     "weight": 20,
     "author": "fhq",
     "home": "https://www.bt.cn",

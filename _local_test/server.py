@@ -152,18 +152,20 @@ http {
     _write_inert(os.path.join(WWWROOT, '.user.ini'),
                  '; BTFW-INERT-SAMPLE - all directives are commented out\n'
                  '; auto_prepend_file = /tmp/x.gif\n')
-    # 攻击访问日志（nginx combined 格式）
+    # 攻击访问日志（nginx combined 格式，时间取最近 30 分钟，方便查看今日/7天统计）
+    def _lt(delta_min):
+        return time.strftime('%d/%b/%Y:%H:%M:%S +0800', time.localtime(time.time() - delta_min * 60))
     lines = [
-        '203.0.113.7 - - [05/Nov/2026:10:00:01 +0800] "GET /index.php?id=1%20union%20select%20user,password%20from%20users HTTP/1.1" 200 812 "-" "sqlmap/1.6.12"',
-        '203.0.113.7 - - [05/Nov/2026:10:00:02 +0800] "GET /index.php?id=1%20or%201=1 HTTP/1.1" 200 512 "-" "Mozilla/5.0 sqlmap"',
-        '198.51.100.9 - - [05/Nov/2026:10:01:11 +0800] "GET /.env HTTP/1.1" 404 162 "-" "nikto/2.1.6"',
-        '198.51.100.9 - - [05/Nov/2026:10:01:12 +0800] "GET /wp-admin/setup-config.php HTTP/1.1" 404 162 "-" "gobuster/3.1"',
-        '198.51.100.9 - - [05/Nov/2026:10:01:13 +0800] "GET /../../etc/passwd HTTP/1.1" 400 150 "-" "masscan"',
-        '203.0.113.8 - - [05/Nov/2026:10:02:05 +0800] "POST /wp-login.php HTTP/1.1" 200 320 "http://casino.example" "python-requests/2.28"',
-        '203.0.113.8 - - [05/Nov/2026:10:02:06 +0800] "GET /search?q=<script>alert(1)</script> HTTP/1.1" 200 900 "-" "Mozilla/5.0"',
-        '192.0.2.55 - - [05/Nov/2026:10:03:20 +0800] "GET /index.php HTTP/1.1" 200 812 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"',
-        '203.0.113.9 - - [05/Nov/2026:10:04:01 +0800] "GET /backup.sql HTTP/1.1" 404 162 "-" "semrushbot"',
-        '203.0.113.9 - - [05/Nov/2026:10:04:02 +0800] "GET /uploads/photo.jpg.php?cmd=id HTTP/1.1" 200 88 "-" "curl/7.8"',
+        '203.0.113.7 - - [' + _lt(28) + '] "GET /index.php?id=1%20union%20select%20user,password%20from%20users HTTP/1.1" 200 812 "-" "sqlmap/1.6.12"',
+        '203.0.113.7 - - [' + _lt(27) + '] "GET /index.php?id=1%20or%201=1 HTTP/1.1" 200 512 "-" "Mozilla/5.0 sqlmap"',
+        '198.51.100.9 - - [' + _lt(26) + '] "GET /.env HTTP/1.1" 404 162 "-" "nikto/2.1.6"',
+        '198.51.100.9 - - [' + _lt(25) + '] "GET /wp-admin/setup-config.php HTTP/1.1" 404 162 "-" "gobuster/3.1"',
+        '198.51.100.9 - - [' + _lt(24) + '] "GET /../../etc/passwd HTTP/1.1" 400 150 "-" "masscan"',
+        '203.0.113.8 - - [' + _lt(22) + '] "POST /wp-login.php HTTP/1.1" 200 320 "http://casino.example" "python-requests/2.28"',
+        '203.0.113.8 - - [' + _lt(21) + '] "GET /search?q=<script>alert(1)</script> HTTP/1.1" 200 900 "-" "Mozilla/5.0"',
+        '192.0.2.55 - - [' + _lt(20) + '] "GET /index.php HTTP/1.1" 200 812 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"',
+        '203.0.113.9 - - [' + _lt(18) + '] "GET /backup.sql HTTP/1.1" 404 162 "-" "semrushbot"',
+        '203.0.113.9 - - [' + _lt(17) + '] "GET /uploads/photo.jpg.php?cmd=id HTTP/1.1" 200 88 "-" "curl/7.8"',
     ]
     _write_if_absent(ACCESS_LOG, '\n'.join(lines) + '\n')
 
@@ -250,13 +252,20 @@ def clear_demo_data():
             DB.execute('DELETE FROM %s' % t)
         except Exception:
             pass
-    # 自学习产物 / 分析游标 / 扫描状态 / 下发记录 / 审计日志
+    # 自学习产物 / 分析游标 / 扫描状态 / 下发记录 / 审计日志 / FIM / 配置历史 / MD5 黑名单
     for rel in ('versions/pending_rules.json', 'tmp/log_pos.json', 'tmp/last_deploy.json',
                 'tmp/deploy_sites.json', 'tmp/scan_state.json', 'tmp/scan_index.json',
-                'tmp/runtime_rules.json', 'logs/audit.log'):
+                'tmp/runtime_rules.json', 'logs/audit.log',
+                'tmp/cron_status.json', 'tmp/fim_index.json', 'tmp/fim_state.json',
+                'tmp/waf_history.json', 'rules/hash_blacklist_custom.json'):
         try:
             os.remove(os.path.join(DATA, rel))
         except OSError:
+            pass
+    for d in (os.path.join(DATA, 'backup', 'waf_hist'),):
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
             pass
     # 演示站点的 WAF 配置与站点开关记录
     for rel in ('waf/vhost/demo.test.conf', 'waf/apache/demo.test.conf',
@@ -374,8 +383,10 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
         if u.path in ('/', '/index.html'):
             html = self._read(os.path.join(PLUGIN, 'static', 'index.html')).decode('utf-8')
-            html = html.replace('<script src="index.js"></script>',
-                                '<script src="/jquery-lite.js"></script>\n<script src="/index.js"></script>')
+            import re as _re
+            html = _re.sub(r'<script src="index\.js[^"]*"></script>',
+                           '<script src="/jquery-lite.js"></script>\n<script src="/index.js"></script>',
+                           html)
             html = html.replace('</body>',
                                 '<div style="max-width:1200px;margin:16px auto;color:#999;font-size:12px">'
                                 '本地测试模式 · 数据沙箱: _local_test/data · 木马样本为不可执行 inert 文本'
@@ -703,10 +714,10 @@ def selftest():
         role = MAIN._current_role(Args({'admin_user': 'tester'}))
         if role != 'auditor':
             raise ValueError('用户角色未生效: %s' % role)
-        denied = MAIN.AddRule(Args({'role': 'auditor', 'rule_type': 'ip_black',
+        denied = MAIN.AddRule(Args({'admin_user': 'tester', 'role': 'admin', 'rule_type': 'ip_black',
                                     'pattern': '203.0.113.99'}))
         if denied.get('status'):
-            raise ValueError('只读角色竟然能改规则')
+            raise ValueError('只读角色/role参数竟然能改规则')
         got = MAIN.GetUserRoles(Args({}))
         if not got.get('status'):
             raise ValueError('读取映射失败: %s' % got)
@@ -916,6 +927,325 @@ def selftest():
         DB.execute("DELETE FROM alerts WHERE channel LIKE 'push:%'")
         return {'md': len(md), 'text': len(tx), 'payloads': len(sent), 'dingtalk_sign': True}
     ck('状态/威慑推送', _notify_push)
+
+    def _perm_security():
+        MAIN.SaveUserRoles(Args({'mapping': json.dumps({'tester': 'operator'})}))
+        try:
+            # 子账号即使传 role=admin 也不能提权(role 参数不再被信任)
+            r = MAIN.AddRule(Args({'admin_user': 'tester', 'role': 'admin', 'rule_type': 'ip_black',
+                                   'pattern': '203.0.113.123'}))
+            if r.get('status'):
+                raise ValueError('role 参数提权未被拦截: %s' % r)
+            # 已配置映射表但用户未映射 -> 最小权限 auditor
+            r2 = MAIN.AddRule(Args({'admin_user': 'stranger', 'rule_type': 'ip_black',
+                                    'pattern': '203.0.113.124'}))
+            if r2.get('status'):
+                raise ValueError('未映射用户应默认 auditor')
+            if MAIN._current_role(Args({'admin_user': 'admin'})) != 'admin':
+                raise ValueError('admin 账号被误判')
+            # 非管理员读取推送/全局设置时凭据必须脱敏
+            MAIN.nf.save({'url': 'https://example.com/hook', 'secret': 'SECxyz', 'enable': False})
+            g = MAIN.GetNotifyConfig(Args({'admin_user': 'tester'}))
+            cfg = (g.get('data') or {}).get('cfg') or {}
+            if cfg.get('url') != '***' or cfg.get('secret') != '***':
+                raise ValueError('非管理员读取推送配置未脱敏: %s' % cfg)
+            s = MAIN.GetSettings(Args({'admin_user': 'tester'}))
+            if ((s.get('data') or {}).get('notify') or {}).get('url') != '***':
+                raise ValueError('GetSettings 未脱敏 notify')
+            # 非管理员回写脱敏值不应把 *** 存成真实配置
+            sv = MAIN.SaveNotifyConfig(Args({'admin_user': 'tester',
+                                             'cfg': json.dumps({'url': '***', 'secret': '***',
+                                                                'kind': 'generic'})}))
+            if not sv.get('status') or MAIN.nf.cfg().get('url') != 'https://example.com/hook':
+                raise ValueError('脱敏回写破坏了真实配置: %s' % sv)
+        finally:
+            MAIN.SaveUserRoles(Args({'mapping': '{}'}))
+            MAIN.nf.save({'enable': False, 'url': '', 'kind': 'wecom', 'format': 'markdown', 'secret': ''})
+        bad = MAIN.SaveAlertConfig(Args({'cfg': json.dumps({'channels': [
+            {'type': 'webhook', 'name': 'x', 'url': 'http://127.0.0.1:8080/x'}]})}))
+        if bad.get('status'):
+            raise ValueError('回环地址 Webhook 未被拒绝')
+        MAIN.SaveAlertConfig(Args({'cfg': json.dumps({'channels': []})}))
+        return {'role_param_blocked': True, 'masked': True}
+    ck('权限/脱敏安全', _perm_security)
+
+    def _deploy_rollback():
+        from public_base import WebServer as _WS
+        from public_base import F as _F, PLUGIN_ROOT as _PR
+        vhost = os.path.join(VHOST_NG, 'demo.test.conf')
+        gen = os.path.join(_PR, 'waf', 'vhost', 'demo.test.conf')
+        before_v = _F.read_file(vhost)
+        before_g = _F.read_file(gen)
+        orig_test = _WS.test_config
+        try:
+            _WS.test_config = staticmethod(lambda web: False)
+            r = MAIN.SetSitesWaf(Args({'sites': 'demo.test', 'on': '0'}))
+            d = (r or {}).get('data') or {}
+            if not (d.get('fail') or []):
+                raise ValueError('校验失败未被报告: %s' % r)
+            if _F.read_file(vhost) != before_v or _F.read_file(gen) != before_g:
+                raise ValueError('下发失败后 vhost/生成配置未恢复')
+        finally:
+            _WS.test_config = orig_test
+            _WS.invalidate_test_cache()
+        return {'rolled_back': True}
+    ck('批量下发失败回滚', _deploy_rollback)
+
+    def _manual_rollback():
+        MAIN.ao.save_version('stable', 'selftest-stable')
+        MAIN.AddRule(Args({'rule_type': 'url', 'name': 'selftest-tmp',
+                           'pattern': 'selftest_only_pattern_xyz'}))
+        try:
+            r = MAIN.RollbackRules(Args({}))
+            if not r.get('status'):
+                raise ValueError('手动回滚失败: %s' % r)
+            left = [x for x in MAIN.re.get_rules('url') if x.get('pattern') == 'selftest_only_pattern_xyz']
+            if left:
+                raise ValueError('回滚后临时规则仍存在')
+            return {'msg': (r.get('msg') or '')[:40]}
+        finally:
+            for x in MAIN.re.get_rules('url'):
+                if x.get('pattern') == 'selftest_only_pattern_xyz':
+                    MAIN.re.del_rule('url', x['id'])
+    ck('手动回滚到稳定版本', _manual_rollback)
+
+    def _approve_pending_ip():
+        from public_base import PLUGIN_ROOT as _PR
+        MAIN.ao.save_pending([{'type': 'ip_black', 'name': '自动封禁:203.0.113.55',
+                               'pattern': '203.0.113.55', 'reason': 'selftest'}])
+        try:
+            r = MAIN.ApprovePending(Args({'pattern': '203.0.113.55', 'approve': '1'}))
+            if not r.get('status'):
+                raise ValueError('采纳候选规则失败: %s' % r)
+            conf = open(os.path.join(_PR, 'waf', 'global', 'blacklist.map'), encoding='utf-8').read()
+            if 'deny 203.0.113.55;' not in conf:
+                raise ValueError('采纳的 IP 规则未写入 Nginx 名单')
+            return {'ip_applied': True}
+        finally:
+            for x in MAIN.re.get_rules('ip_black'):
+                if x.get('pattern') == '203.0.113.55':
+                    MAIN.re.del_rule('ip_black', x['id'])
+            MAIN.wd.apply_blacklist()
+    ck('候选 IP 规则采纳生效', _approve_pending_ip)
+
+    def _region_block():
+        from public_base import PLUGIN_ROOT as _PR
+        rid = MAIN.re.add_rule('ip_region', '地区封禁:CN', 'CN', level='medium', mode='block')
+        try:
+            MAIN.wd.sync_blacklist_map()
+            conf = open(os.path.join(_PR, 'waf', 'global', 'blacklist.map'), encoding='utf-8').read()
+            if 'deny 1.0.1.0/24;' not in conf:
+                raise ValueError('地区规则未生成 deny 网段: %s' % conf[:400])
+            return {'cn_blocked': True}
+        finally:
+            MAIN.re.del_rule('ip_region', rid)
+            MAIN.wd.sync_blacklist_map()
+    ck('地区封禁真拦截', _region_block)
+
+    def _multisite_logs():
+        from public_base import WebServer as _WS, PLUGIN_ROOT as _PR
+        site_log = os.path.join(os.path.dirname(ACCESS_LOG), 'site-a.test.log')
+        line = ('203.0.113.66 - - [05/Nov/2026:10:05:00 +0800] "GET /index.php?id=1%20union%20'
+                'select%20user%20from%20users HTTP/1.1" 200 100 "-" "sqlmap/1.6"\n')
+        with open(site_log, 'w', encoding='utf-8') as fp:
+            fp.write(line)
+        orig = _WS.access_logs
+        try:
+            _WS.access_logs = staticmethod(
+                lambda web='nginx': [ACCESS_LOG, site_log] if web == 'nginx' else [])
+            try:
+                os.remove(os.path.join(_PR, 'tmp', 'log_pos.json'))
+            except OSError:
+                pass
+            MAIN.la.analyze_all()
+            r = MAIN.GetLogs(Args({'page': '1', 'limit': '20', 'site': 'site-a.test'}))
+            rows = (r.get('data') or {}).get('rows') or []
+            if not rows or rows[0].get('site') != 'site-a.test':
+                raise ValueError('分站日志未按站点归属入库: %s' % r)
+            # LIKE 通配符转义: 下划线不应匹配任意字符
+            r2 = MAIN.GetLogs(Args({'page': '1', 'limit': '20', 'keyword': '____'}))
+            if (r2.get('data') or {}).get('total'):
+                raise ValueError('LIKE 通配符未转义: %s' % r2)
+            return {'site_rows': len(rows)}
+        finally:
+            _WS.access_logs = orig
+            try:
+                os.remove(site_log)
+            except OSError:
+                pass
+    ck('分站日志与站点归属', _multisite_logs)
+
+    def _scan_dedupe():
+        from public_base import DB as _DB
+        try:
+            MAIN.av.scan(full=True)
+            n1 = _DB.execute('SELECT COUNT(*) c FROM scan_file', fetch='one')['c']
+            r2 = MAIN.av.scan(full=True)
+            n2 = _DB.execute('SELECT COUNT(*) c FROM scan_file', fetch='one')['c']
+            if n1 == 0 or n1 != n2:
+                raise ValueError('重复扫描结果累加: %s -> %s' % (n1, n2))
+            paths = [x['path'] for x in _DB.execute('SELECT path FROM scan_file', fetch='all')]
+            if n2 != len(set(paths)):
+                raise ValueError('scan_file 存在同路径重复行')
+            return {'files': n2, 'threats': r2.get('threats')}
+        finally:
+            for x in MAIN.re.get_rules('path_scan'):
+                if x.get('source') == 'antivirus':
+                    MAIN.re.del_rule('path_scan', x['id'])
+    ck('木马扫描结果去重', _scan_dedupe)
+
+    def _mail_ssl():
+        from alert_manager import AlertManager
+        import smtplib
+        calls = {}
+
+        class FakeSMTP(object):
+            def __init__(self, host, port, timeout=None):
+                calls['smtp'] = (host, port)
+                calls['starttls'] = False
+
+            def starttls(self):
+                calls['starttls'] = True
+
+            def login(self, u, p):
+                pass
+
+            def sendmail(self, f, t, m):
+                calls['sent'] = True
+
+            def quit(self):
+                pass
+
+        class FakeSSL(FakeSMTP):
+            def __init__(self, host, port, timeout=None):
+                FakeSMTP.__init__(self, host, port, timeout)
+                calls['ssl'] = (host, port)
+
+        orig_s, orig_ssl = smtplib.SMTP, smtplib.SMTP_SSL
+        try:
+            smtplib.SMTP, smtplib.SMTP_SSL = FakeSMTP, FakeSSL
+            am = AlertManager()
+            ch = {'type': 'mail', 'to': 'a@example.com', 'smtp': 'smtp.example.com', 'port': 465,
+                  'from': 'f@example.com', 'user': 'u', 'password': 'p', 'ssl': True}
+            if not am._send_mail(ch, 'warn', 't', 'b') or 'ssl' not in calls:
+                raise ValueError('465 未使用 SMTP_SSL: %s' % calls)
+            calls.clear()
+            ch['port'] = 587
+            if not am._send_mail(ch, 'warn', 't', 'b') or not calls.get('starttls'):
+                raise ValueError('587 未使用 STARTTLS: %s' % calls)
+        finally:
+            smtplib.SMTP, smtplib.SMTP_SSL = orig_s, orig_ssl
+        return {'ssl465': True, 'starttls587': True}
+    ck('邮件通道 SSL 逻辑', _mail_ssl)
+
+    def _digest_level():
+        am = MAIN.am
+        cfg = MAIN.GetAlertConfig(Args({}))['data']
+        cfg['enable'] = True
+        cfg['min_level'] = 'warn'
+        cfg['channels'] = []
+        MAIN.SaveAlertConfig(Args({'cfg': json.dumps(cfg)}))
+        try:
+            if am.send('info', 'selftest-info', 'y') is not False:
+                raise ValueError('info 应被 warn 过滤')
+            r = am.send('info', 'selftest-info', 'y', force_level=True)
+            if r is False:
+                raise ValueError('force_level 摘要仍被级别过滤')
+        finally:
+            cfg['enable'] = False
+            MAIN.SaveAlertConfig(Args({'cfg': json.dumps(cfg)}))
+        return {'force_level': True}
+    ck('告警摘要级别', _digest_level)
+
+    def _templates():
+        r = MAIN.ApplyRuleTemplate(Args({'template_id': 'wordpress'}))
+        if not r.get('status') or (r.get('data') or {}).get('added', 0) < 1:
+            raise ValueError('模板应用失败: %s' % r)
+        for x in MAIN.re.get_rules('url'):
+            if x.get('source') == 'template':
+                MAIN.re.del_rule('url', x['id'])
+        MAIN.wd.deploy_all_sites()
+        return r.get('data')
+    ck('规则模板包', _templates)
+
+    def _waf_history():
+        from public_base import PLUGIN_ROOT as _PR, F as _F
+        MAIN.wd.deploy_global()
+        rows = MAIN.GetWafHistory(Args({})).get('data') or []
+        if not rows:
+            raise ValueError('未生成 WAF 配置历史')
+        gp = os.path.join(_PR, 'waf', 'global', 'btfirewall_global.conf')
+        good = _F.read_file(gp)
+        _F.write_file(gp, '# broken by selftest\n')
+        r = MAIN.RollbackWafHistory(Args({'id': rows[0]['id']}))
+        if not r.get('status') or _F.read_file(gp) != good:
+            raise ValueError('WAF 历史回滚失败: %s' % r)
+        return {'history': len(rows)}
+    ck('WAF 配置历史回滚', _waf_history)
+
+    def _hash_and_sig():
+        n = MAIN.av.update_signatures([{'name': 'bad', 'pattern': '(a+)+', 'score': 10}])
+        if n != 0:
+            raise ValueError('ReDoS 特征未被拒绝: %s' % n)
+        md5 = 'a' * 32
+        r = MAIN.AddHashBlacklist(Args({'md5': md5, 'name': 'selftest'}))
+        if not r.get('status'):
+            raise ValueError('添加 MD5 失败: %s' % r)
+        sigs = MAIN.GetSignatures(Args({}))['data'].get('hash_blacklist') or []
+        if not any(x.get('md5') == md5 for x in sigs):
+            raise ValueError('MD5 黑名单未返回')
+        MAIN.DelHashBlacklist(Args({'md5': md5}))
+        return {'hash_ok': True, 'redos_blocked': True}
+    ck('MD5黑名单/特征校验', _hash_and_sig)
+
+    def _fim_test():
+        p = os.path.join(WWWROOT, 'uploads', 'fim_new.php')
+        with open(p, 'w', encoding='utf-8') as fp:
+            fp.write('<?php /* BTFW-INERT-SAMPLE */ echo 1;\n')
+        try:
+            r = MAIN.ScanFim(Args({}))
+            if not r.get('status') or (r.get('data') or {}).get('new', 0) < 1:
+                raise ValueError('FIM 未发现新增文件: %s' % r)
+            ev = MAIN.GetFimEvents(Args({'page': '1', 'limit': '20'}))
+            if not (ev.get('data') or {}).get('rows'):
+                raise ValueError('FIM 事件为空')
+            MAIN.ClearFimEvents(Args({}))
+            return {'new': r['data']['new']}
+        finally:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            try:
+                os.remove(os.path.join(DATA, 'tmp', 'fim_index.json'))
+            except OSError:
+                pass
+    ck('文件完整性监控', _fim_test)
+
+    def _report_cron():
+        r = MAIN.ExportReportHtml(Args({'days': '7'}))
+        d = r.get('data') or {}
+        if not r.get('status') or '<h1>' not in (d.get('content') or ''):
+            raise ValueError('HTML 报告生成失败: %s' % r)
+        p = d.get('path')
+        if p and os.path.exists(p):
+            os.remove(p)
+        c = MAIN.GetCronStatus(Args({}))
+        if not c.get('status') or 'status' not in (c.get('data') or {}):
+            raise ValueError('计划任务状态接口异常: %s' % c)
+        return {'report': True, 'cron': True}
+    ck('防护报告/计划任务状态', _report_cron)
+
+    def _cron_run():
+        import cron_task
+        r = cron_task.run()
+        if 'analyze' not in r or 'scan' not in r or 'fim' not in r:
+            raise ValueError('cron 运行结果异常: %s' % str(r)[:200])
+        st = (MAIN.GetCronStatus(Args({})).get('data') or {}).get('status') or {}
+        if not st.get('last_run'):
+            raise ValueError('cron 状态未写入')
+        return {'last_run': st.get('last_run'), 'scan_skip': st.get('scan_skip')}
+    ck('计划任务完整执行', _cron_run)
 
     def _waf_conf_check():
         from public_base import F, PLUGIN_ROOT

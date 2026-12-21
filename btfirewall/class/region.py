@@ -4,7 +4,7 @@
 # 优先级: 宝塔内置 ip_url/纯真库 > 内置常用网段表 > 未识别
 # 可选扩展: 放置 ip2region.xdb 至 /www/server/btfirewall/rules/ 自动启用(仅做接口预留, 不引入额外依赖)
 import os, json
-from public_base import F, PLUGIN_ROOT
+from public_base import F, PLUGIN_ROOT, S
 
 # 内置精简网段表（覆盖常用国家/地区；完整库可放置 custom_region.json 扩展）
 DEFAULT_NETS = [
@@ -78,6 +78,29 @@ def ip_to_int(ip):
         return struct.unpack('!I', socket.inet_aton(str(ip)))[0]
     except Exception:
         return None
+
+
+def get_country_cidrs(country):
+    """取指定国家/地区的内置或自定义网段(用于地区封禁下发到 Nginx deny)
+
+    优先使用用户维护的 custom_region.json, 未配置时回退内置精简网段表。
+    """
+    code = str(country or '').upper().strip()
+    if not code:
+        return []
+    try:
+        custom = F.read_json(os.path.join(PLUGIN_ROOT, 'rules', 'custom_region.json'))
+        if isinstance(custom, list):
+            for c in custom:
+                if isinstance(c, dict) and str(c.get('country', '')).upper() == code:
+                    return [str(x) for x in (c.get('cidrs') or [])
+                            if S.valid_cidr(str(x))][:500]
+    except Exception:
+        pass
+    for c, cidrs in DEFAULT_NETS:
+        if c.upper() == code:
+            return [str(x) for x in cidrs if S.valid_cidr(str(x))]
+    return []
 
 
 def cidr_to_range(cidr):

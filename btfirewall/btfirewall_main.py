@@ -11,12 +11,53 @@ sys.path.insert(0, os.path.join(PLUGIN_DIR, 'class'))
 
 from public_base import Conf, DB, F, PLUGIN_ROOT, PLUGIN_DIR, WebServer, S, FLock
 from rule_engine import RuleEngine, RULE_TYPES
-from log_analyzer import LogAnalyzer
+from log_analyzer import LogAnalyzer, ip_in_cidr
 from waf_deploy import WafDeploy
 from ai_optimizer import AiOptimizer
 from alert_manager import AlertManager
 from antivirus import Antivirus
 from notify import Notify
+from fim import Fim
+from report import Report
+
+_ANALYSIS_CACHE = {'ts': 0, 'data': None}
+_CRON_STATUS_PATH = os.path.join(PLUGIN_ROOT, 'tmp', 'cron_status.json')
+
+# 内置规则模板包(常见 CMS/框架加固), 可在规则库页一键应用
+RULE_TEMPLATES = [
+    {'id': 'wordpress', 'name': 'WordPress 加固',
+     'desc': '配置备份探测、上传目录脚本执行、用户枚举、主题/插件编辑器',
+     'rules': [
+         {'rule_type': 'url', 'name': 'WP 配置备份探测',
+          'pattern': r'wp-config\.php\.(bak|old|save|swp|txt)', 'level': 'high', 'mode': 'block'},
+         {'rule_type': 'url', 'name': '上传目录 PHP 执行',
+          'pattern': r'/wp-content/uploads/.*\.(php|phtml|phar)$', 'level': 'high', 'mode': 'block'},
+         {'rule_type': 'url', 'name': 'WP 用户枚举接口',
+          'pattern': r'/wp-json/wp/v2/users', 'level': 'medium', 'mode': 'log'},
+         {'rule_type': 'url', 'name': 'WP 主题/插件编辑器',
+          'pattern': r'/wp-admin/(theme|plugin)-editor\.php', 'level': 'high', 'mode': 'block'},
+     ]},
+    {'id': 'discuz', 'name': 'Discuz 加固',
+     'desc': '附件目录脚本、UC 接口探测、配置文件访问',
+     'rules': [
+         {'rule_type': 'url', 'name': 'Discuz 附件目录脚本',
+          'pattern': r'/data/attachment/.*\.(php|phtml|asp|jsp)$', 'level': 'high', 'mode': 'block'},
+         {'rule_type': 'url', 'name': 'Discuz UC 接口探测',
+          'pattern': r'/uc_server/.*\.php', 'level': 'medium', 'mode': 'log'},
+         {'rule_type': 'path_scan', 'name': 'Discuz 配置文件访问',
+          'pattern': r'/config/config_(global|ucenter)\.php', 'level': 'high', 'mode': 'block'},
+     ]},
+    {'id': 'thinkphp', 'name': 'ThinkPHP 加固',
+     'desc': 'ThinkPHP 5.x 远程代码执行特征、运行日志泄露',
+     'rules': [
+         {'rule_type': 'url', 'name': 'ThinkPHP 5 远程代码执行',
+          'pattern': r'\?s=.*(invokefunction|call_user_func)', 'level': 'critical', 'mode': 'block'},
+         {'rule_type': 'url', 'name': 'ThinkPHP 5.x 漏洞路径',
+          'pattern': r'index/\\think\\app/invokefunction', 'level': 'critical', 'mode': 'block'},
+         {'rule_type': 'path_scan', 'name': 'ThinkPHP 日志泄露',
+          'pattern': r'/runtime/log/', 'level': 'medium', 'mode': 'block'},
+     ]},
+]
 
 
 class main(object):
@@ -30,24 +71,32 @@ class main(object):
         self.am = AlertManager()
         self.av = Antivirus()
         self.nf = Notify()
+        self.fim = Fim()
 
     # ---------- 权限检查 ----------
+    @staticmethod
+    def _current_user(get):
+        """解析当前面板用户名(仅取面板/服务端传入的用户名, 不接受客户端 role 参数)"""
+        return (str(getattr(get, 'admin_user', '') or '').strip() or
+                str(os.environ.get('BT_USER', '') or '').strip())
+
     def _current_role(self, get):
         """解析当前登录用户角色
 
         优先级:
-          1. 面板反向代理注入的 role 参数（最可靠, 需要一个注入点）
-          2. 面板会话用户名（BT_USER / 请求参数 admin_user）-> settings.json 的 user_roles 映射
-          3. 兜底 admin（与旧版本行为一致, 不会因为拿不到用户而锁死管理入口）
+          1. 面板会话用户名(BT_USER / 请求参数 admin_user) -> settings.json 的 user_roles 映射
+          2. 已配置映射表但用户未命中 -> 最小权限 auditor(避免子账号默认拿到管理员)
+          3. 尚未配置任何映射 -> 兼容旧行为 admin(避免首次安装/拿不到用户名时锁死管理入口)
+        注意: 不再接受客户端传入的 role 参数(旧实现可被 POST role=admin 提权)。
         """
-        role = str(getattr(get, 'role', '') or '').strip()
-        if role:
-            return role
-        user = str(getattr(get, 'admin_user', '') or '').strip() or \
-            str(os.environ.get('BT_USER', '') or os.environ.get('USER', '') or '').strip()
+        user = self._current_user(get)
         mapping = Conf.get('user_roles', {}) or {}
-        if user and isinstance(mapping, dict) and user in mapping:
-            return str(mapping[user])
+        if user and isinstance(mapping, dict) and mapping:
+            if user in mapping:
+                return str(mapping[user])
+            if user.lower() in ('admin', 'root'):
+                return 'admin'
+            return 'auditor'
         return 'admin'
 
     def _check_perm(self, perm, get):
@@ -55,6 +104,11 @@ class main(object):
         perms = Conf.get('permissions', {}).get(role, [])
         if '*' in perms or perm in perms:
             return role
+        try:
+            Conf.audit('denied', '%s 需要权限 %s (角色=%s, 用户=%s)' % (
+                getattr(get, '__class__', ''), perm, role, self._current_user(get)))
+        except Exception:
+            pass
         raise RuntimeError('当前角色[%s]无权限执行此操作' % role)
 
     def _resp(self, ok, data=None, msg=''):
@@ -290,10 +344,10 @@ class main(object):
                           (len(removed), self._deploy_msg('', r).strip()))
 
     def TestRule(self, get):
-        """规则测试: 用给定 URI/UA/Referer 走一遍规则匹配, 预判误伤(不下发任何配置)"""
+        """规则测试: 用给定 URI/UA/Referer(可选 IP) 走一遍规则匹配, 预判误伤(不下发任何配置)"""
         self._check_perm('view', get)
         # 未填 IP 时不做名单匹配, 避免 127.0.0.1 命中默认白名单导致"任何请求都不拦截"的误导结果
-        ip = str(getattr(get, 'ip', '') or '')
+        ip = str(getattr(get, 'ip', '') or '').strip()
         try:
             hits = self.la.match_request(
                 ip=ip, method=str(getattr(get, 'method', 'GET') or 'GET'),
@@ -302,24 +356,28 @@ class main(object):
                 referer=str(getattr(get, 'referer', '') or ''))
         except Exception as e:
             return self._resp(False, msg='测试失败: %s' % e)
-        white = bool(ip) and any(r.get('pattern') == ip and r.get('on', True)
-                                 for r in self.re.get_rules('ip_white'))
+        white = False
+        if ip:
+            for r in self.re.get_rules('ip_white'):
+                if not r.get('on', True):
+                    continue
+                pat = str(r.get('pattern') or '')
+                if pat == ip or ('/' in pat and ip_in_cidr(ip, pat)):
+                    white = True
+                    break
         return self._resp(True, {'hits': hits, 'count': len(hits), 'ip': ip or '(未指定)',
                                  'whitelisted': white})
 
     def _apply_ip_rules(self):
-        """IP 名单变更后: 重写黑白名单文件 -> 语法校验 -> reload(失败保留原配置不中断服务)"""
-        m = self.wd.sync_blacklist_map()
-        done = []
-        for web in ('nginx', 'apache'):
-            try:
-                if WebServer.test_config(web) is False:
-                    continue
-                if WebServer.reload(web):
-                    done.append(web)
-            except Exception:
-                continue
-        self._ip_apply_note = self._apply_note(done, m)
+        """IP 名单变更后: 重写黑白名单文件 -> 语法校验 -> 失败恢复原名单 -> reload"""
+        r = self.wd.apply_blacklist()
+        m = r.get('map') or {}
+        done = r.get('done') or []
+        note = self._apply_note(done, m)
+        if r.get('errors'):
+            note += '；' + '; '.join(r['errors'])
+        self._ip_apply_note = note
+        self._ip_apply_errors = r.get('errors') or []
         return done
 
     @staticmethod
@@ -341,9 +399,8 @@ class main(object):
         if rt in ('url', 'ua', 'referer', 'sqli', 'xss', 'upload',
                   'trojan', 'bot', 'path_scan', 'freq'):
             try:
-                if rt == 'freq':
-                    # 频率规则会新增 map/zone, 必须先刷新全局文件再生成站点配置
-                    self.wd.deploy_global()
+                # deploy_all_sites 会先重写全局文件(频率规则的 map/zone 在此生成)再生成站点配置,
+                # 最后统一校验并 reload 一次, 无需先单独 deploy_global 再 reload 一遍
                 r = self.wd.deploy_all_sites()
                 if r.get('fail'):
                     note += '；%d 个站点配置下发失败，请到系统诊断查看' % len(r['fail'])
@@ -510,14 +567,33 @@ class main(object):
     def GetLogs(self, get):
         self._check_perm('logs', get)
         kw = lambda k, d=None: getattr(get, k, d)
+        try:
+            page = int(kw('page', 1) or 1)
+            limit = int(kw('limit', 20) or 20)
+        except (TypeError, ValueError):
+            page, limit = 1, 20
         return self._resp(True, self.la.get_logs(
-            page=int(kw('page', 1)), limit=int(kw('limit', 20)),
+            page=page, limit=limit,
             rule_type=kw('rule_type'), ip=kw('ip'), level=kw('level'),
-            start=kw('start'), end=kw('end'), keyword=kw('keyword')))
+            start=kw('start'), end=kw('end'), keyword=kw('keyword'),
+            site=kw('site'), action=kw('act')))
 
     def GetStats(self, get):
         self._check_perm('view', get)
-        return self._resp(True, self.la.get_stats(days=int(getattr(get, 'days', 7))))
+        try:
+            days = int(getattr(get, 'days', 7) or 7)
+        except (TypeError, ValueError):
+            days = 7
+        return self._resp(True, self.la.get_stats(days=days))
+
+    def GetLogSites(self, get):
+        """攻击日志出现过的站点列表(日志页站点筛选下拉)"""
+        self._check_perm('logs', get)
+        try:
+            days = int(getattr(get, 'days', 90) or 90)
+        except (TypeError, ValueError):
+            days = 90
+        return self._resp(True, self.la.list_sites(days))
 
     def MarkFalsePositive(self, get):
         self._check_perm('logs', get)
@@ -588,14 +664,18 @@ class main(object):
     def ExportLogs(self, get):
         self._check_perm('logs', get)
         try:
-            fmt = str(getattr(get, 'fmt', '') or 'csv')
+            fmt = str(getattr(get, 'fmt', '') or 'csv').lower()
+            if fmt not in ('csv', 'json'):
+                fmt = 'csv'
             path = self.la.export_logs(fmt,
                                        start=getattr(get, 'start', None) or None,
                                        end=getattr(get, 'end', None) or None,
                                        rule_type=getattr(get, 'rule_type', None) or None,
                                        keyword=getattr(get, 'keyword', None) or None,
                                        ip=getattr(get, 'ip', None) or None,
-                                       level=getattr(get, 'level', None) or None)
+                                       level=getattr(get, 'level', None) or None,
+                                       site=getattr(get, 'site', None) or None,
+                                       action=getattr(get, 'act', None) or None)
             return self._resp(True, {'path': path, 'filename': os.path.basename(path),
                                      'content': F.read_text_smart(path),
                                      'mime': 'text/csv;charset=utf-8' if fmt == 'csv' else 'application/json;charset=utf-8'},
@@ -611,6 +691,13 @@ class main(object):
         return self._resp(True, msg='日志已清理')
 
     # ================= 告警 =================
+    @staticmethod
+    def _mask_secret_fields(d):
+        for k in ('url', 'secret', 'to', 'user', 'password', 'smtp', 'from'):
+            if k in d and d.get(k):
+                d[k] = '***'
+        return d
+
     def GetAlertConfig(self, get):
         role = self._check_perm('view', get)
         cfg = Conf.get('alert')
@@ -618,9 +705,7 @@ class main(object):
             # 非管理员不下发通道地址/密钥, 避免越权拿到 Webhook 与邮箱凭据
             cfg = json.loads(json.dumps(cfg, ensure_ascii=False))
             for ch in cfg.get('channels') or []:
-                for k in ('url', 'secret', 'to', 'user', 'password', 'smtp', 'from'):
-                    if k in ch:
-                        ch[k] = '***'
+                self._mask_secret_fields(ch)
         # 附上每个通道最近一次发送结果, 通道列表可直接显示"成功/失败"
         try:
             rows = DB.execute('SELECT channel,ok,ts FROM alerts ORDER BY id DESC LIMIT 80',
@@ -646,17 +731,57 @@ class main(object):
             if not isinstance(cfg, dict):
                 return self._resp(False, msg='配置格式错误: 需要 JSON 对象')
             cur = Conf.get('alert')
+            old_channels = cur.get('channels') or []
+            if 'channels' in cfg:
+                if not isinstance(cfg['channels'], list) or len(cfg['channels']) > 20:
+                    return self._resp(False, msg='通道列表格式错误或超过 20 个')
+                clean_channels = []
+                for idx, ch in enumerate(cfg['channels']):
+                    if not isinstance(ch, dict):
+                        return self._resp(False, msg='通道配置格式错误')
+                    ch = dict(ch)
+                    old = old_channels[idx] if idx < len(old_channels) and \
+                        isinstance(old_channels[idx], dict) else {}
+                    # 非管理员读取时字段被脱敏为 ***, 原样提交时回填旧值, 避免把 *** 存成真实配置
+                    for k in ('url', 'secret', 'to', 'user', 'password', 'smtp', 'from'):
+                        if ch.get(k) == '***' and old.get(k) is not None:
+                            ch[k] = old.get(k)
+                    ctype = str(ch.get('type') or '')
+                    if ctype not in ('webhook', 'dingtalk', 'wecom', 'mail', 'feishu', 'bark'):
+                        return self._resp(False, msg='不支持的告警通道类型: %s' % ctype)
+                    if ctype == 'mail':
+                        to = str(ch.get('to') or '').strip()
+                        if not to or '@' not in to:
+                            return self._resp(False, msg='邮件通道需填写有效的收件人邮箱')
+                        try:
+                            port = int(ch.get('port') or (465 if ch.get('ssl') else 25))
+                        except (TypeError, ValueError):
+                            return self._resp(False, msg='邮件通道端口无效')
+                        if not 1 <= port <= 65535:
+                            return self._resp(False, msg='邮件通道端口需在 1~65535')
+                        ch['port'] = port
+                    else:
+                        url = str(ch.get('url') or '').strip()
+                        if not url or not S.valid_webhook_url(url):
+                            return self._resp(False, msg='Webhook 地址需为 http/https 且不能指向本机回环地址')
+                        ch['url'] = url
+                    ch['enable'] = bool(ch.get('enable', True))
+                    ml = str(ch.get('min_level') or '')
+                    if ml and ml not in ('info', 'warn', 'high', 'critical'):
+                        return self._resp(False, msg='通道最低级别无效: %s' % ml)
+                    evs = ch.get('events')
+                    if isinstance(evs, list):
+                        ch['events'] = [x for x in evs
+                                        if x in ('attack', 'malware', 'rollback', 'digest')]
+                    clean_channels.append(ch)
+                cfg['channels'] = clean_channels
             cur.update(cfg)
-            # 通道级过滤条件校验: 级别名称与事件类型必须是已知值
-            for ch in cur.get('channels') or []:
-                ch['enable'] = bool(ch.get('enable', True))
-                ml = str(ch.get('min_level') or '')
-                if ml and ml not in ('info', 'warn', 'high', 'critical'):
-                    return self._resp(False, msg='通道最低级别无效: %s' % ml)
-                evs = ch.get('events')
-                if isinstance(evs, list):
-                    ch['events'] = [x for x in evs
-                                    if x in ('attack', 'malware', 'rollback', 'digest')]
+            if 'min_level' in cfg and cfg['min_level'] not in ('info', 'warn', 'high', 'critical'):
+                return self._resp(False, msg='全局最低级别无效')
+            try:
+                cur['cooldown'] = max(0, min(int(cur.get('cooldown', 300) or 0), 86400))
+            except (TypeError, ValueError):
+                cur['cooldown'] = 300
             sil = cur.get('silence') or {}
             if sil:
                 for k in ('start', 'end'):
@@ -695,11 +820,21 @@ class main(object):
 
     # ================= 状态/威慑推送(Webhook) =================
     def GetNotifyConfig(self, get):
-        """返回推送配置 + 四种消息预览(Markdown/纯文本 × 状态/威慑)"""
-        # 属于告警通道配置, 含 Webhook 地址与加签密钥, 按 alert 权限校验
-        self._check_perm('alert', get)
+        """返回推送配置 + 四种消息预览(Markdown/纯文本 × 状态/威慑)
+
+        含 Webhook 地址与加签密钥: 非 admin 读取时脱敏为 ***。
+        """
+        role = self._check_perm('alert', get)
         try:
-            return self._resp(True, {'cfg': self.nf.cfg(), 'preview': self.nf.preview()})
+            cfg = self.nf.cfg()
+            masked = False
+            if role != 'admin':
+                cfg = dict(cfg)
+                for k in ('url', 'secret'):
+                    if cfg.get(k):
+                        cfg[k] = '***'
+                masked = True
+            return self._resp(True, {'cfg': cfg, 'preview': self.nf.preview(), 'masked': masked})
         except Exception as e:
             return self._resp(False, msg='生成预览失败: %s' % e)
 
@@ -712,6 +847,10 @@ class main(object):
             cfg = json.loads(raw)
             if not isinstance(cfg, dict):
                 return self._resp(False, msg='配置格式错误: 需要 JSON 对象')
+            old = self.nf.cfg()
+            for k in ('url', 'secret'):
+                if cfg.get(k) == '***' and old.get(k):
+                    cfg[k] = old.get(k)
             cur = self.nf.save(cfg)
             return self._resp(True, cur, '推送配置已保存')
         except Exception as e:
@@ -743,6 +882,8 @@ class main(object):
     def RunAnalysis(self, get):
         self._check_perm('ai', get)
         r = self.ao.run_cycle()
+        _ANALYSIS_CACHE['ts'] = 0
+        _ANALYSIS_CACHE['data'] = None
         if r.get('skip'):
             return self._resp(True, r, '未执行：%s' % r['skip'])
         return self._resp(True, r, '分析完成：生成规则 %s 条，优化 %s 条%s' % (
@@ -751,7 +892,12 @@ class main(object):
 
     def GetAnalysis(self, get):
         self._check_perm('view', get)
+        now = time.time()
+        if _ANALYSIS_CACHE.get('data') is not None and now - _ANALYSIS_CACHE.get('ts', 0) < 60:
+            return self._resp(True, _ANALYSIS_CACHE['data'])
         feats = self.ao.analyze_features()
+        _ANALYSIS_CACHE['ts'] = now
+        _ANALYSIS_CACHE['data'] = feats
         return self._resp(True, feats)
 
     def GetPendingRules(self, get):
@@ -764,12 +910,24 @@ class main(object):
             pat = str(getattr(get, 'pattern', '') or '')
             if not pat:
                 return self._resp(False, msg='缺少规则内容')
-            n = self.ao.approve_pending(pat, str(getattr(get, 'approve', '1')) == '1')
+            approve = str(getattr(get, 'approve', '1')) == '1'
+            rtype = ''
+            for it in self.ao.get_pending():
+                if it.get('pattern') == pat:
+                    rtype = it.get('type') or ''
+                    break
+            n = self.ao.approve_pending(pat, approve)
             if n:
-                r = self.wd.deploy_all_sites()
-                return self._resp(True, n, '已处理 %d 条候选规则，并%s' %
-                                  (n, self._deploy_msg('下发', r).strip()))
-            return self._resp(True, n, '候选规则已忽略')
+                if approve:
+                    # 与手动新增规则走同一套下发路径: IP 名单重写名单文件并 reload,
+                    # 特征规则重新生成站点配置, 避免"采纳了却没生效"
+                    note = self._after_rule_change(rtype) if rtype else ''
+                    if not rtype:
+                        r = self.wd.deploy_all_sites()
+                        note = '；' + self._deploy_msg('下发', r).strip()
+                    return self._resp(True, n, '已采纳 %d 条候选规则并下发%s' % (n, note))
+                return self._resp(True, n, '候选规则已忽略')
+            return self._resp(True, 0, '未找到该候选规则(可能已处理)')
         except Exception as e:
             return self._resp(False, msg='处理失败: %s' % e)
 
@@ -785,10 +943,14 @@ class main(object):
         self._check_perm('ai', get)
         try:
             v = str(getattr(get, 'version_id', '') or '')
-            self.re.restore(version_id=int(v) if v.isdigit() else None)
+            res = self.re.restore(version_id=int(v) if v.isdigit() else None)
             self._apply_ip_rules()
             r = self.wd.deploy_all_sites()
-            return self._resp(True, r, '规则已回滚并重新下发(' + self._deploy_msg('', r).strip() + ')')
+            vid = res.get('version_id') if isinstance(res, dict) else ''
+            tag = res.get('tag') if isinstance(res, dict) else ''
+            target = ('版本 #%s%s' % (vid, '(%s)' % tag if tag else '')) if vid else '上一稳定版本'
+            return self._resp(True, r, '规则已回滚至%s并重新下发(%s)' %
+                              (target, self._deploy_msg('', r).strip()))
         except Exception as e:
             return self._resp(False, msg=str(e))
 
@@ -816,10 +978,13 @@ class main(object):
             if not raw.strip():
                 return self._resp(False, msg='请粘贴规则 JSON')
             data = json.loads(raw)
-            self.re.import_rules(data, str(getattr(get, 'mode', 'merge') or 'merge'))
+            res = self.re.import_rules(data, str(getattr(get, 'mode', 'merge') or 'merge'))
             self._apply_ip_rules()
             r = self.wd.deploy_all_sites()
-            return self._resp(True, r, '规则导入成功(' + self._deploy_msg('', r).strip() + ')')
+            extra = ''
+            if isinstance(res, dict):
+                extra = '（导入 %d 条，跳过 %d 条）' % (res.get('imported', 0), res.get('skipped', 0))
+            return self._resp(True, r, '规则导入成功' + extra + '(' + self._deploy_msg('', r).strip() + ')')
         except Exception as e:
             return self._resp(False, msg='导入失败: %s' % e)
 
@@ -835,7 +1000,7 @@ class main(object):
     def RestoreBackup(self, get):
         self._check_perm('rule', get)
         try:
-            f = str(getattr(get, 'file', '') or '')
+            f = os.path.basename(str(getattr(get, 'file', '') or ''))
             v = str(getattr(get, 'version_id', '') or '')
             if f:
                 self.re.restore(file=f)
@@ -895,10 +1060,13 @@ class main(object):
             data = json.loads(json.dumps(data, ensure_ascii=False))
             alert = data.get('alert') or {}
             for ch in alert.get('channels') or []:
-                for k in ('url', 'secret', 'to', 'user', 'password', 'smtp', 'from'):
-                    if k in ch:
-                        ch[k] = '***'
+                self._mask_secret_fields(ch)
             data['alert'] = alert
+            notify = data.get('notify') or {}
+            for k in ('url', 'secret'):
+                if notify.get(k):
+                    notify[k] = '***'
+            data['notify'] = notify
         return self._resp(True, data)
 
     def GetUserRoles(self, get):
@@ -908,7 +1076,7 @@ class main(object):
             return self._resp(False, msg='仅管理员可查看用户角色映射')
         return self._resp(True, {'mapping': Conf.get('user_roles', {}) or {},
                                  'roles': list((Conf.get('permissions') or {}).keys()),
-                                 'current_user': str(os.environ.get('BT_USER', '') or '')})
+                                 'current_user': self._current_user(get)})
 
     def SaveUserRoles(self, get):
         """保存 面板用户名 -> 角色 映射; 用于让子账号按角色受限"""
@@ -973,10 +1141,12 @@ class main(object):
                         continue
                     if len(pat) > 200:
                         raise ValueError('限速豁免正则过长(<=200): %s' % pat[:40])
-                    if '"' in pat or ';' in pat or '}' in pat:
-                        raise ValueError('限速豁免正则不能包含 " ; } : %s' % pat[:40])
+                    if '"' in pat or ';' in pat or '{' in pat or '}' in pat or re.search(r'\s', pat):
+                        raise ValueError('限速豁免正则不能包含 " ; { } 或空白: %s' % pat[:40])
                     if not S.valid_regexp(pat):
                         raise ValueError('限速豁免正则非法: %s' % pat[:40])
+                    if S.pcre_risky(pat):
+                        raise ValueError('限速豁免正则不兼容 Nginx PCRE: %s' % pat[:40])
                     clean.append(pat)
                 lr['skip_paths'] = clean
             kv['limit_req'] = lr
@@ -988,6 +1158,68 @@ class main(object):
             if code not in (403, 404, 429, 444, 503):
                 raise ValueError('拦截状态码只支持 403/404/429/444/503')
             kv['block_return'] = code
+        if 'log_keep_days' in kv:
+            try:
+                days = int(kv['log_keep_days'])
+            except (TypeError, ValueError):
+                raise ValueError('日志保留天数必须是整数')
+            if not 1 <= days <= 3650:
+                raise ValueError('日志保留天数需在 1~3650 之间')
+            kv['log_keep_days'] = days
+        if 'fp_rate_limit' in kv:
+            try:
+                v = float(kv['fp_rate_limit'])
+            except (TypeError, ValueError):
+                raise ValueError('误报率阈值必须是数字')
+            if not 0.01 <= v <= 0.9:
+                raise ValueError('误报率阈值需在 0.01~0.9 之间')
+            kv['fp_rate_limit'] = round(v, 4)
+        for bk in ('auto_learn', 'audit', 'waf_on'):
+            if bk in kv:
+                kv[bk] = bool(kv[bk])
+        if 'auto_apply' in kv and kv['auto_apply'] not in ('confirm', 'auto'):
+            raise ValueError('auto_apply 仅支持 confirm / auto')
+        if 'login_guard' in kv:
+            lg = kv.get('login_guard') or {}
+            if not isinstance(lg, dict):
+                raise ValueError('login_guard 格式错误')
+            lg['enable'] = bool(lg.get('enable'))
+            paths = lg.get('paths') or []
+            if isinstance(paths, str):
+                paths = [x.strip() for x in paths.split('\n') if x.strip()]
+            clean = []
+            for p in paths[:30]:
+                p = str(p).strip()
+                if not p or len(p) > 120 or not p.startswith('/'):
+                    raise ValueError('登录路径需以 / 开头且长度<=120: %s' % p[:40])
+                if not S.valid_regexp(p):
+                    raise ValueError('登录路径格式非法: %s' % p[:40])
+                clean.append(p)
+            lg['paths'] = clean
+            for k, lo, hi, name in (('threshold', 1, 100000, '封禁阈值'),
+                                    ('window', 60, 86400, '统计窗口'),
+                                    ('ban', 60, 30 * 86400, '封禁时长')):
+                try:
+                    lg[k] = max(lo, min(hi, int(lg.get(k) or (10 if k == 'threshold' else
+                                                             600 if k == 'window' else 3600))))
+                except (TypeError, ValueError):
+                    raise ValueError('%s 必须是整数' % name)
+            kv['login_guard'] = lg
+        if 'fim' in kv:
+            fm = kv.get('fim') or {}
+            if not isinstance(fm, dict):
+                raise ValueError('fim 格式错误')
+            fm['enable'] = bool(fm.get('enable'))
+            try:
+                fm['interval'] = max(300, min(int(fm.get('interval') or 3600), 86400))
+            except (TypeError, ValueError):
+                fm['interval'] = 3600
+            kv['fim'] = fm
+        if 'weekly_report' in kv:
+            wr = kv.get('weekly_report') or {}
+            if not isinstance(wr, dict):
+                raise ValueError('weekly_report 格式错误')
+            kv['weekly_report'] = {'enable': bool(wr.get('enable'))}
         return kv
 
     def SaveSettings(self, get):
@@ -1038,7 +1270,7 @@ class main(object):
             with open(path, 'rb') as fp:
                 fp.seek(0, os.SEEK_END)
                 size = fp.tell()
-                fp.seek(max(0, size - 512 * 1024))     # 只读末尾 512KB, 避免大文件全量载入
+                fp.seek(max(0, size - 1024 * 1024))    # 只读末尾 1MB, 避免大文件全量载入(审计日志超过 5MB 自动轮转)
                 raw = fp.read()
             lines = raw.decode('utf-8', 'ignore').splitlines()
         except Exception:
@@ -1084,8 +1316,13 @@ class main(object):
 
     def GetScanResults(self, get):
         self._check_perm('view', get)
+        try:
+            page = max(1, int(getattr(get, 'page', 1) or 1))
+            limit = max(1, min(int(getattr(get, 'limit', 20) or 20), 500))
+        except (TypeError, ValueError):
+            page, limit = 1, 20
         return self._resp(True, self.av.get_results(
-            page=int(getattr(get, 'page', 1)), limit=int(getattr(get, 'limit', 20)),
+            page=page, limit=limit,
             level=getattr(get, 'level', None), site=getattr(get, 'site', None),
             keyword=getattr(get, 'keyword', None),
             include_fp=str(getattr(get, 'include_fp', '0')) == '1'))
@@ -1188,7 +1425,9 @@ class main(object):
     def ExportScanReport(self, get):
         self._check_perm('view', get)
         try:
-            fmt = str(getattr(get, 'fmt', '') or 'csv')
+            fmt = str(getattr(get, 'fmt', '') or 'csv').lower()
+            if fmt not in ('csv', 'json'):
+                fmt = 'csv'
             path = self.av.export_report(fmt)
             return self._resp(True, {'path': path, 'filename': os.path.basename(path),
                                      'content': F.read_text_smart(path),
@@ -1202,12 +1441,141 @@ class main(object):
         self.av.clear_results()
         return self._resp(True, msg='扫描结果已清空')
 
+    # ================= MD5 黑名单管理 =================
+    def AddHashBlacklist(self, get):
+        self._check_perm('admin', get)
+        try:
+            n = self.av.add_hash(getattr(get, 'md5', ''), getattr(get, 'name', ''))
+            return self._resp(True, {'count': n}, '已加入 MD5 黑名单')
+        except Exception as e:
+            return self._resp(False, msg=str(e))
+
+    def DelHashBlacklist(self, get):
+        self._check_perm('admin', get)
+        n = self.av.del_hash(getattr(get, 'md5', ''))
+        return self._resp(True, {'count': n}, '已从 MD5 黑名单移除')
+
+    # ================= 规则模板 =================
+    def GetRuleTemplates(self, get):
+        self._check_perm('view', get)
+        out = []
+        for t in RULE_TEMPLATES:
+            out.append({'id': t['id'], 'name': t['name'], 'desc': t['desc'],
+                        'count': len(t['rules']), 'rules': t['rules']})
+        return self._resp(True, out)
+
+    def ApplyRuleTemplate(self, get):
+        self._check_perm('rule', get)
+        try:
+            tid = str(getattr(get, 'template_id', '') or '')
+            tpl = None
+            for t in RULE_TEMPLATES:
+                if t['id'] == tid:
+                    tpl = t
+                    break
+            if not tpl:
+                return self._resp(False, msg='模板不存在')
+            added, skipped = 0, 0
+            for r in tpl['rules']:
+                try:
+                    self.re.add_rule(r['rule_type'], r['name'], r['pattern'],
+                                     level=r.get('level', 'high'), mode=r.get('mode', 'block'),
+                                     note='模板:%s' % tpl['name'], source='template')
+                    added += 1
+                except Exception:
+                    skipped += 1
+            note = ''
+            if added:
+                try:
+                    self.wd.deploy_all_sites()
+                    note = '；已重新下发已开启防护的站点'
+                except Exception:
+                    pass
+            return self._resp(True, {'added': added, 'skipped': skipped},
+                              '模板[%s]已应用: 新增 %d 条，跳过 %d 条(已存在/无效)%s' %
+                              (tpl['name'], added, skipped, note))
+        except Exception as e:
+            return self._resp(False, msg='应用模板失败: %s' % e)
+
+    # ================= WAF 配置历史与一键回滚 =================
+    def GetWafHistory(self, get):
+        self._check_perm('view', get)
+        return self._resp(True, self.wd.waf_history())
+
+    def RollbackWafHistory(self, get):
+        self._check_perm('toggle', get)
+        try:
+            hid = str(getattr(get, 'id', '') or '')
+            if not hid:
+                return self._resp(False, msg='缺少历史版本 ID')
+            r = self.wd.waf_rollback(hid)
+            return self._resp(True, r, '已回滚 WAF 配置到历史版本 %s' % hid)
+        except Exception as e:
+            return self._resp(False, msg='回滚失败: %s' % e)
+
+    # ================= 计划任务状态 =================
+    def GetCronStatus(self, get):
+        self._check_perm('view', get)
+        st = F.read_json(_CRON_STATUS_PATH, {}) or {}
+        log_path = os.path.join(PLUGIN_ROOT, 'logs', 'cron.log')
+        tail = ''
+        try:
+            if os.path.isfile(log_path):
+                with open(log_path, 'rb') as fp:
+                    fp.seek(0, os.SEEK_END)
+                    size = fp.tell()
+                    fp.seek(max(0, size - 4096))
+                    tail = fp.read().decode('utf-8', 'ignore')
+        except Exception:
+            pass
+        return self._resp(True, {'status': st, 'log_tail': tail[-4000:]})
+
+    # ================= 文件完整性监控(FIM) =================
+    def GetFimEvents(self, get):
+        self._check_perm('view', get)
+        return self._resp(True, self.fim.get_events(
+            page=getattr(get, 'page', 1), limit=getattr(get, 'limit', 50),
+            keyword=getattr(get, 'keyword', '') or '',
+            event=getattr(get, 'event', '') or ''))
+
+    def ScanFim(self, get):
+        self._check_perm('admin', get)
+        r = self.fim.scan()
+        return self._resp(True, r, '完整性扫描完成: 检查 %d 个文件，新增 %d，修改 %d，删除 %d' %
+                          (r['files'], r['new'], r['modified'], r['deleted']))
+
+    def ClearFimEvents(self, get):
+        self._check_perm('admin', get)
+        self.fim.clear_events()
+        return self._resp(True, msg='FIM 事件已清空')
+
+    def ResetFimIndex(self, get):
+        self._check_perm('admin', get)
+        self.fim.reset_index()
+        return self._resp(True, msg='FIM 基线已重置')
+
+    # ================= 防护报告 =================
+    def ExportReportHtml(self, get):
+        self._check_perm('view', get)
+        try:
+            days = int(getattr(get, 'days', 7) or 7)
+            path, content, fname = Report().build_html(days)
+            return self._resp(True, {'path': path, 'filename': fname, 'content': content,
+                                     'mime': 'text/html;charset=utf-8'}, '报告已生成')
+        except Exception as e:
+            return self._resp(False, msg='生成报告失败: %s' % e)
+
 
 def _api_guard(fn):
     """统一兜底: 权限异常/未捕获异常都转成 JSON 响应, 避免面板层直接 500"""
     def wrapper(self, get=None):
+        get = {} if get is None else get
         try:
-            return fn(self, {} if get is None else get)
+            try:
+                Conf.set_audit_user(self._current_user(get))
+            except Exception:
+                pass
+            return fn(self, get)
         except Exception as e:
             if isinstance(e, RuntimeError):
                 msg = str(e)

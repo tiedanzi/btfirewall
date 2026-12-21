@@ -23,8 +23,9 @@ class AlertManager(object):
     def _cool_key(title):
         """冷却键: 把标题里的 IP/数字归一化, 让"同一类告警"共享冷却(旧版按完整标题去重, 几乎不生效)"""
         import re as _re
-        return _re.sub(r'\d{1,3}(?:\.\d{1,3}){3}', 'IP',
-                       _re.sub(r'\d+', 'N', str(title or '')))[:120]
+        s = _re.sub(r'\d{1,3}(?:\.\d{1,3}){3}', 'IP', str(title or ''))
+        s = _re.sub(r'\d+', 'N', s)
+        return s[:120]
 
     @staticmethod
     def _in_silence(cfg):
@@ -62,11 +63,13 @@ class AlertManager(object):
             return False
         return True
 
-    def send(self, level, title, body, force=False, event='attack', only_index=None):
+    def send(self, level, title, body, force=False, event='attack', only_index=None,
+             force_level=False):
         cfg = Conf.get('alert', {})
         if not cfg.get('enable') and not force:
             return False
-        if LEVELS.get(level, 0) < LEVELS.get(cfg.get('min_level', 'warn'), 1) and not force:
+        if LEVELS.get(level, 0) < LEVELS.get(cfg.get('min_level', 'warn'), 1) and \
+                not force and not force_level:
             return False
         if not force and self._in_silence(cfg):
             return False
@@ -116,29 +119,60 @@ class AlertManager(object):
                            'text': {'content': '【智御防火墙 %s】%s\n%s' % (level, title, body[:1800])}})
         return self._post(ch['url'], data)
 
+    def _send_feishu(self, ch, level, title, body):
+        """飞书群机器人: 文本消息"""
+        data = json.dumps({'msg_type': 'text',
+                           'content': {'text': '【智御防火墙 %s】%s\n%s' % (level, title, body[:1800])}})
+        return self._post(ch['url'], data)
+
+    def _send_bark(self, ch, level, title, body):
+        """Bark(iOS 推送): POST JSON"""
+        data = json.dumps({'title': '智御防火墙 %s' % level, 'body': '%s\n%s' % (title, body[:1500]),
+                           'group': 'btfirewall'})
+        return self._post(ch['url'], data)
+
     def _send_mail(self, ch, level, title, body):
-        """走宝塔面板内置邮件(sendmail/smtp)模块"""
-        try:
-            import public
-            if hasattr(public, 'send_mail'):
-                return public.send_mail(title, body)
-        except Exception:
-            pass
-        # 退化为本地 sendmail
+        """邮件通道: 优先使用通道自身 SMTP 配置(465 隐式 SSL 用 SMTP_SSL, 587/25 用 STARTTLS);
+        未配置 SMTP 时回退到宝塔面板内置发信模块 / 本机 sendmail。"""
+        to = str(ch.get('to') or '').strip()
+        if not to:
+            return False
+        smtp_host = str(ch.get('smtp') or '').strip()
+        if not smtp_host:
+            try:
+                import public
+                if hasattr(public, 'send_mail'):
+                    return bool(public.send_mail(title, body))
+            except Exception:
+                pass
+            smtp_host = '127.0.0.1'
         try:
             import smtplib
             from email.mime.text import MIMEText
             msg = MIMEText(body, 'plain', 'utf-8')
             msg['Subject'] = '[btfirewall %s] %s' % (level, title)
-            msg['From'] = ch.get('from', 'btfirewall@localhost')
-            msg['To'] = ch['to']
-            s = smtplib.SMTP(ch.get('smtp', '127.0.0.1'), int(ch.get('port', 25)), timeout=10)
-            if ch.get('ssl'):
-                s.starttls()
-            if ch.get('user'):
-                s.login(ch['user'], ch['password'])
-            s.sendmail(msg['From'], [ch['to']], msg.as_string())
-            s.quit()
+            msg['From'] = ch.get('from') or ch.get('user') or 'btfirewall@localhost'
+            msg['To'] = to
+            use_ssl = bool(ch.get('ssl'))
+            try:
+                port = int(ch.get('port') or (465 if use_ssl else 25))
+            except (TypeError, ValueError):
+                port = 465 if use_ssl else 25
+            if use_ssl and port == 465:
+                s = smtplib.SMTP_SSL(smtp_host, port, timeout=10)
+            else:
+                s = smtplib.SMTP(smtp_host, port, timeout=10)
+                if use_ssl:
+                    s.starttls()
+            try:
+                if ch.get('user'):
+                    s.login(ch['user'], ch.get('password') or '')
+                s.sendmail(msg['From'], [to], msg.as_string())
+            finally:
+                try:
+                    s.quit()
+                except Exception:
+                    pass
             return True
         except Exception:
             return False
@@ -162,11 +196,16 @@ class AlertManager(object):
                 pass
         req = _Req(url, data=data.encode('utf-8'),
                    headers={'Content-Type': 'application/json'})
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        ctx = None
         try:
-            resp = _u.urlopen(req, timeout=8, context=ctx)
+            ctx = ssl.create_default_context()     # 恢复证书校验, 防止告警内容被中间人读取/篡改
+        except Exception:
+            ctx = None
+        try:
+            if ctx is not None:
+                resp = _u.urlopen(req, timeout=8, context=ctx)
+            else:
+                resp = _u.urlopen(req, timeout=8)
             return resp.getcode() == 200
         except Exception:
             return False
@@ -197,13 +236,21 @@ class AlertManager(object):
         if row['c'] >= 100:
             return self.send('critical', '攻击高峰: 10分钟内%d次' % row['c'], body,
                              force=True, event='digest')
-        return self.send('info', '防护摘要: 10分钟内%d次' % row['c'], body, event='digest')
+        # 摘要属于低频汇总: 不受全局 min_level 过滤(否则默认 warn 级别下永远发不出去),
+        # 但仍遵守告警开关、静默时段与冷却时间
+        return self.send('info', '防护摘要: 10分钟内%d次' % row['c'], body,
+                         event='digest', force_level=True)
 
     # ---------- 历史 ----------
     def history(self, page=1, limit=20):
+        try:
+            page = max(1, int(page or 1))
+            limit = max(1, min(int(limit or 20), 200))
+        except (TypeError, ValueError):
+            page, limit = 1, 20
         total = DB.execute('SELECT COUNT(*) c FROM alerts', fetch='one')['c']
         rows = DB.execute('SELECT * FROM alerts ORDER BY id DESC LIMIT ? OFFSET ?',
                           (limit, (page - 1) * limit), fetch='all')
         for r in rows:
             r['time_str'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['ts']))
-        return {'total': total, 'rows': rows}
+        return {'total': total, 'rows': rows, 'page': page, 'limit': limit}

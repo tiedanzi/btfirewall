@@ -5,8 +5,9 @@
 h1{color:#20a53a;font-size:22px}h3{border-left:3px solid #20a53a;padding-left:8px;margin-top:24px}
 ul{padding-left:22px}code{background:#f4f6f8;padding:1px 6px;border-radius:4px}</style></head>
 <body>
-<h1>智御防火墙 BTFirewall v1.6.2</h1>
+<h1>智御防火墙 BTFirewall v1.7.0</h1>
 <p>为宝塔面板打造的全功能网站防火墙（WAF），基于 Nginx/Apache 原生指令 + 日志智能分析 + 木马查杀引擎，无需第三方模块，资源占用低。</p>
+<p>v1.7.0 新增：站点级日志与报表、规则编辑/CMS 模板包、系统设置中心、登录暴破防护、文件完整性监控（FIM）、WAF 配置历史与一键回滚、飞书/Bark 告警、MD5 黑名单管理、HTML 防护周报；地区封禁可按内置网段真正下发 Nginx deny。</p>
 <h3>核心能力</h3>
 <ul>
   <li><b>流量与访问控制</b>：IP 黑白名单（变更即时校验并 reload 生效，白名单优先放行）、<b>临时封禁（1 小时/24 小时/7 天自动解封）</b>、IP 段/地区封禁、IP 粘贴提取与批量封禁（自动生成 <code>x.x.x.0-x.x.x.255</code>、一键复制、网段/单 IP 开关）、<b>服务端分页搜索</b>与批量删除、名单批量导出（TXT/CSV/JSON）、端口与协议规则、URL/UA/Referer 过滤、限速与频率限制（<b>静态资源与自定义 URL 可豁免</b>）、防暴力破解与 CC 攻击。</li>

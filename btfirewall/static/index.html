@@ -154,7 +154,7 @@ details.fold[open]{padding-bottom:10px}
 <div class="bfw-app">
   <!-- ============ 左侧分组导航 ============ -->
   <aside class="bfw-nav">
-    <div class="brand"><span class="dot"></span>智御防火墙 <span class="ver">v1.6</span></div>
+    <div class="brand"><span class="dot"></span>智御防火墙 <span class="ver">v1.7.0</span></div>
     <div class="nav-group">
       <div class="nav-title">概览</div>
       <a class="nav-item on" data-p="p-overview"><span>防护总览</span></a>
@@ -191,6 +191,7 @@ details.fold[open]{padding-bottom:10px}
       <div class="nav-title">系统</div>
       <a class="nav-item" data-p="p-waf"><span>WAF 部署诊断</span></a>
       <a class="nav-item" data-p="p-data"><span>导入导出与备份</span></a>
+      <a class="nav-item" data-p="p-settings"><span>系统设置</span></a>
       <a class="nav-item" data-p="p-perm"><span>权限与审计</span></a>
     </div>
   </aside>
@@ -275,6 +276,7 @@ details.fold[open]{padding-bottom:10px}
           <input id="pr-pat" placeholder="正则/关键词，回车即添加" style="width:320px">
           <button class="btn primary" onclick="BFW.addRule('protect')">添加规则</button>
           <span class="fill"></span>
+          <button class="btn plain" onclick="BFW.showRuleTemplates()">规则模板</button>
           <button class="btn plain" onclick="BFW.showRuleTest()">规则测试</button>
         </div>
         <details class="fold">
@@ -338,9 +340,8 @@ details.fold[open]{padding-bottom:10px}
         <div class="page-head">
           <div><h2>地区封禁</h2><p>按 IP 归属国家/地区拦截</p></div>
         </div>
-        <div class="hint warn">
-          当前环境未加载 GeoIP 数据库：地区规则<b>只会写入攻击日志并触发告警，不会在 Nginx/Apache 层直接拦截</b>。
-          需要真正拦截请使用 IP 网段封禁，或安装 GeoIP 模块后在 Nginx 层配置。
+        <div class="hint warn" id="region-hint">
+          地区规则按国家代码匹配日志并告警；同时，内置（或 custom_region.json 自定义）网段表中的国家/地区在动作选「拦截」时，会自动写入 Nginx 黑名单实现真正拦截。未收录的国家/地区仅记录告警，请改用 IP 网段封禁或扩展 custom_region.json。
         </div>
         <div class="toolbar">
           <input id="rg-code" placeholder="国家代码，如 CN / US / RU" style="width:200px">
@@ -379,6 +380,10 @@ details.fold[open]{padding-bottom:10px}
         </div>
         <div class="toolbar">
           <select id="lg-type"><option value="">全部类型</option></select>
+          <select id="lg-site"><option value="">全部站点</option></select>
+          <select id="lg-action">
+            <option value="">全部动作</option><option value="block">拦截</option><option value="log">仅记录</option>
+          </select>
           <select id="lg-level">
             <option value="">全部级别</option><option value="critical">critical</option>
             <option value="high">high</option><option value="medium">medium</option><option value="low">low</option>
@@ -406,6 +411,7 @@ details.fold[open]{padding-bottom:10px}
             <button class="btn primary" onclick="BFW.loadStats()">刷新</button>
             <button class="btn plain" onclick="BFW.exportStats('csv')">导出 CSV</button>
             <button class="btn plain" onclick="BFW.exportStatsPng()">导出图片</button>
+            <button class="btn plain" onclick="BFW.exportReportHtml()">导出 HTML 报告</button>
           </div>
         </div>
         <div class="cards" id="st-cards"></div>
@@ -415,6 +421,8 @@ details.fold[open]{padding-bottom:10px}
         </div>
         <div class="sec">Top 攻击来源</div>
         <div class="table-wrap" id="st-ips"></div>
+        <div class="sec">站点分布</div>
+        <div class="table-wrap" id="st-sites"></div>
       </div>
 
       <!-- ================= 告警中心 ================= -->
@@ -544,6 +552,8 @@ details.fold[open]{padding-bottom:10px}
         <div id="waf-box" class="muted">加载中...</div>
         <div class="sec">规则下发预览</div>
         <div id="deploy-preview" class="muted">加载中...</div>
+        <div class="sec">配置历史与一键回滚 <span class="muted">（每次成功下发自动保存生成配置快照，保留最近 20 份）</span></div>
+        <div class="table-wrap" id="waf-history"></div>
       </div>
 
       <!-- ================= 导入导出与备份 ================= -->
@@ -563,6 +573,67 @@ details.fold[open]{padding-bottom:10px}
           <div class="k">规则文件</div><div>rules/rules.json（导入/导出的格式）</div>
           <div class="k">数据库</div><div>db/btfirewall.db（攻击日志/扫描结果/版本/告警）</div>
           <div class="k">配置备份</div><div>backup/conf/（每次改动用户 vhost 前的原始文件）</div>
+        </div>
+      </div>
+
+      <!-- ================= 系统设置 ================= -->
+      <div class="panel" id="p-settings">
+        <div class="page-head">
+          <div><h2>系统设置</h2><p>日志保留、拦截状态码、误报阈值、登录暴破防护、文件完整性监控与计划任务状态</p></div>
+          <div class="toolbar" style="margin:0">
+            <button class="btn primary" onclick="BFW.saveSysSettings()">保存设置</button>
+            <button class="btn plain" onclick="BFW.loadSettingsPage()">刷新</button>
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="box">
+            <div class="sec" style="margin-top:0">常规设置</div>
+            <div class="kv">
+              <div class="k">日志保留天数</div><div><input id="set-log-days" style="width:90px"> 天 <span class="muted">（1~3650，过期攻击日志自动清理）</span></div>
+              <div class="k">拦截返回码</div><div><select id="set-block-return">
+                <option value="403">403</option><option value="404">404</option><option value="429">429</option>
+                <option value="444">444</option><option value="503">503</option></select></div>
+              <div class="k">误报率阈值</div><div><input id="set-fp-rate" style="width:90px"> <span class="muted">（0.01~0.9，超过后自动降级/回滚）</span></div>
+              <div class="k">操作审计</div><div><label class="inline"><input type="checkbox" id="set-audit" style="width:auto"> 记录关键写操作到审计日志</label></div>
+              <div class="k">每周报告</div><div><label class="inline"><input type="checkbox" id="set-weekly" style="width:auto"> 每周一 9 点后生成 HTML 周报并推送摘要（走告警通道）</label></div>
+            </div>
+            <div class="hint" style="margin-top:10px">限速/CC/模式在「速率与 CC」与总览切换；告警与推送在「告警中心」配置。</div>
+          </div>
+          <div class="box">
+            <div class="sec" style="margin-top:0">计划任务状态 <span class="muted">（每 10 分钟）</span></div>
+            <div id="cron-box" class="muted">加载中...</div>
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:12px">
+          <div class="box">
+            <div class="sec" style="margin-top:0">登录 / 后台暴力破解防护</div>
+            <div class="toolbar">
+              <label class="inline">启用 <span class="switch" id="lg-enable" onclick="BFW.toggleSwitch('lg-enable')"><i></i></span></label>
+              <span class="muted">同一 IP 在 10 分钟内 POST 登录接口达阈值即临时封禁</span>
+            </div>
+            <div class="kv">
+              <div class="k">登录路径</div><div><textarea id="lg-paths" rows="2" style="width:100%;font:12px Consolas,monospace" placeholder="/wp-login.php&#10;/admin/login"></textarea></div>
+              <div class="k">阈值 / 窗口</div><div><input id="lg-threshold" style="width:70px"> 次 / <input id="lg-window" style="width:80px"> 秒</div>
+              <div class="k">封禁时长</div><div><input id="lg-ban" style="width:90px"> 秒</div>
+            </div>
+          </div>
+          <div class="box">
+            <div class="sec" style="margin-top:0">文件完整性监控（FIM）</div>
+            <div class="toolbar">
+              <label class="inline">启用 <span class="switch" id="fim-enable" onclick="BFW.toggleSwitch('fim-enable')"><i></i></span></label>
+              <label class="inline">间隔 <input id="fim-interval" style="width:70px"> 秒</label>
+              <button class="btn sm" onclick="BFW.scanFim()">立即扫描</button>
+              <button class="btn sm plain" onclick="BFW.resetFim()">重置基线</button>
+            </div>
+            <div class="muted" id="fim-state" style="margin-bottom:6px"></div>
+            <div class="toolbar" style="margin-bottom:6px">
+              <select id="fim-event"><option value="">全部事件</option><option value="new">新增</option><option value="modified">修改</option><option value="deleted">删除</option></select>
+              <input id="fim-kw" placeholder="路径/站点关键词" style="width:160px">
+              <button class="btn sm primary" onclick="BFW.loadFim(1)">查询</button>
+              <button class="btn sm plain" onclick="BFW.clearFim()">清空事件</button>
+            </div>
+            <div class="table-wrap" id="fim-table" style="max-height:260px"></div>
+          </div>
         </div>
       </div>
 
@@ -593,6 +664,6 @@ details.fold[open]{padding-bottom:10px}
 <div class="modal" id="modal"><div class="box" id="modal-box"></div></div>
 <div class="drawer" id="drawer"><div class="box"><div class="hd" id="drawer-hd">详情</div><div class="bd" id="drawer-bd"></div><div class="ft"><button class="btn" onclick="BFW.closeDrawer()">关闭</button></div></div></div>
 
-<script src="index.js"></script>
+<script src="index.js?v=1.7.0"></script>
 </body>
 </html>

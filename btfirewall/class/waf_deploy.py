@@ -439,13 +439,61 @@ include %s;
 
     def _site_has_include(self, site):
         """vhost 中是否仍残留 include 标记(生成的配置被手工删除时, 需清理避免 nginx -t 失败)"""
-        for d in (WebServer.nginx_vhost_dir(), WebServer.apache_vhost_dir()):
-            if not d:
-                continue
-            p = os.path.join(d, site + '.conf')
-            if os.path.exists(p) and '#BTFW-BEGIN' in F.read_file(p):
+        for web in ('nginx', 'apache'):
+            p = self.find_vhost(site, web)
+            if p and '#BTFW-BEGIN' in (F.read_file(p) or ''):
                 return True
         return False
+
+    @staticmethod
+    def _conf_server_names(path):
+        text = re.sub(r'#[^\n]*', '', F.read_file(path) or '')
+        names = set()
+        for m in re.finditer(r'(?m)^\s*server_name\s+([^;]+);', text):
+            for n in m.group(1).split():
+                n = n.strip().lower()
+                if n and n not in ('_', '""', "''"):
+                    names.add(n)
+        return names
+
+    def find_vhost(self, site, web='nginx'):
+        """定位站点 vhost 配置。
+
+        优先 <站点名>.conf；宝塔 HTML/Go 等项目会生成 html_<域名>.conf 这类带前缀的文件，
+        因此再按文件里的 server_name 精确匹配，最后按带分隔符的文件名兜底。
+        """
+        site = str(site or '').strip()
+        if not site:
+            return ''
+        d = WebServer.nginx_vhost_dir() if web == 'nginx' else WebServer.apache_vhost_dir()
+        if not d or not os.path.isdir(d):
+            return ''
+        exact = os.path.join(d, site + '.conf')
+        if os.path.exists(exact):
+            return exact
+        want = site.lower()
+        rx_block = re.compile(r'(?m)^\s*server\s*\{') if web == 'nginx' else re.compile(r'<VirtualHost[^>]*>', re.I)
+        by_name, by_file = [], []
+        for root, dirs, files in os.walk(d):
+            dirs[:] = [x for x in dirs if x != 'proxy']
+            for f in files:
+                if not f.endswith('.conf') or f.startswith('.'):
+                    continue
+                p = os.path.join(root, f)
+                try:
+                    text = F.read_file(p) or ''
+                except Exception:
+                    continue
+                if want in self._conf_server_names(p):
+                    by_name.append(p)
+                elif rx_block.search(text) and re.search(
+                        r'(?:^|[_\-.])%s(?:[_\-.])' % re.escape(want), f, re.I):
+                    by_file.append(p)
+        cands = by_name or by_file
+        if not cands:
+            return ''
+        cands.sort(key=lambda p: (p.count(os.sep), len(p), p))
+        return cands[0]
 
     def deploy_site(self, site, on=True, mode=None, reload=True, verify=True, ctx=None, history=True):
         """为站点生成/移除 WAF include 配置 (Nginx + Apache 双联动)
@@ -464,8 +512,8 @@ include %s;
             # ---- Nginx ----
             nd = WebServer.nginx_vhost_dir()
             if nd:
-                cf = os.path.join(nd, site + '.conf')
-                if os.path.exists(cf):
+                cf = self.find_vhost(site, 'nginx')
+                if cf:
                     gen = os.path.join(NG_DIR, site + '.conf')
                     snap = self._snapshot([gen, cf])
                     try:
@@ -488,8 +536,8 @@ include %s;
             # ---- Apache ----
             ad = WebServer.apache_vhost_dir()
             if ad:
-                cf = os.path.join(ad, site + '.conf')
-                if os.path.exists(cf):
+                cf = self.find_vhost(site, 'apache')
+                if cf:
                     gen = os.path.join(AP_DIR, site + '.conf')
                     snap = self._snapshot([gen, cf])
                     try:
@@ -711,9 +759,8 @@ include %s;
         c = self.get_site_conf(site)
         mode = c.get('mode') or Conf.get('mode')
         active = bool(c.get('on', False)) and Conf.get('waf_on', True)
-        nd, ad = WebServer.nginx_vhost_dir(), WebServer.apache_vhost_dir()
-        npath = os.path.join(nd, site + '.conf') if nd else ''
-        apath = os.path.join(ad, site + '.conf') if ad else ''
+        npath = self.find_vhost(site, 'nginx')
+        apath = self.find_vhost(site, 'apache')
         ntext = F.read_file(npath) if npath else ''
         atext = F.read_file(apath) if apath else ''
         ctx = self._build_ctx()
@@ -1076,11 +1123,18 @@ include %s;
         if not d:
             return out
         try:
-            for f in os.listdir(d):
-                if f.endswith('.conf'):
+            for root, dirs, files in os.walk(d):
+                dirs[:] = [x for x in dirs if x != 'proxy']
+                for f in files:
+                    if not f.endswith('.conf'):
+                        continue
                     try:
-                        if '#BTFW-BEGIN' in F.read_file(os.path.join(d, f)):
-                            out.append(f[:-5])
+                        text = F.read_file(os.path.join(root, f)) or ''
+                        if '#BTFW-BEGIN' not in text:
+                            continue
+                        # 生成配置文件名就是插件记录的站点名, 不能直接取 vhost 文件名(可能是 html_域名.conf)
+                        m = re.search(r'include\s+[^;]*[\\/]+waf[\\/]+(?:vhost|apache)[\\/]+([^/;\\\s]+)\.conf', text, re.I)
+                        out.append(m.group(1) if m else f[:-5])
                     except Exception:
                         pass
         except Exception:

@@ -6,8 +6,17 @@ var BFW = (function () {
 
   function api(method, data, cb) {
     data = data || {};
+    // 宝塔会把 POST 体里的 name 字段覆盖到 URL 的插件名参数上, 业务字段统一改名 rule_name
+    var payload = {}, pk;
+    for (pk in data) {
+      if (Object.prototype.hasOwnProperty.call(data, pk)) payload[pk] = data[pk];
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, 'name')) {
+      if (!Object.prototype.hasOwnProperty.call(payload, 'rule_name')) payload.rule_name = payload.name;
+      delete payload.name;
+    }
     var url = '/plugin?action=a&name=' + NAME + '&s=' + method;
-    $.post(url, data, function (r) {
+    $.post(url, payload, function (r) {
       if (typeof r === 'string') { try { r = JSON.parse(r); } catch (e) { } }
       if (r && r.status === false && r.msg) toast(r.msg);
       if (cb) cb(r);
@@ -2354,7 +2363,7 @@ var BFW = (function () {
       var rows = r.data.rows;
       setOn($('#badge-av'), 'hide', !_avTotal).text(_avTotal);
       if (!rows.length) { $('#av-table').html('<div class="empty">暂无检出记录，点击上方"快速扫描"开始</div>'); return; }
-      var h = '<table><tr><th>等级/评分</th><th>站点</th><th>文件路径</th><th>命中特征</th><th>状态</th><th>操作</th></tr>';
+      var h = '<table class="tbl-av"><tr><th>等级/评分</th><th>站点</th><th>文件路径</th><th>命中特征</th><th>状态</th><th>操作</th></tr>';
       rows.forEach(function (x) {
         var ops = '';
         if (x.quarantined) {
@@ -2368,8 +2377,8 @@ var BFW = (function () {
           : '<button class="btn sm plain" onclick="BFW.markScanFp(' + x.id + ')">误报</button>';
         h += '<tr><td><span class="tag ' + (x.level === 'critical' || x.level === 'high' ? 'high' : 'medium') + '">' +
           esc(x.level) + '</span> ' + x.score + '</td><td>' + esc(x.site) + '</td>' +
-          '<td style="max-width:260px"><code>' + esc(x.path) + '</code><div class="muted">MD5 ' + esc(x.md5) + '</div></td>' +
-          '<td style="max-width:280px" class="muted">' + esc(x.reasons) + '</td>' +
+          '<td style="max-width:420px"><code>' + esc(x.path) + '</code><div class="muted bfw-md5">MD5 ' + esc(x.md5) + '</div></td>' +
+          '<td style="max-width:420px" class="muted">' + esc(x.reasons) + '</td>' +
           '<td>' + (x.quarantined ? '<span class="tag warn">已隔离</span>' : esc(x.action)) +
           (x.fp ? ' <span class="tag gray">误报</span>' : '') + '</td>' +
           '<td style="white-space:nowrap">' + ops + '</td></tr>';

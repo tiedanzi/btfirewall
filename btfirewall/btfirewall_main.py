@@ -421,7 +421,7 @@ class main(object):
             rt = str(getattr(get, 'rule_type', '') or '')
             if rt not in RULE_TYPES:
                 return self._resp(False, msg='无效的规则类型')
-            name = str(getattr(get, 'name', '') or '')
+            name = str(getattr(get, 'rule_name', '') or getattr(get, 'name', '') or '')
             pattern = str(getattr(get, 'pattern', '') or '')
             level = str(getattr(get, 'level', '') or 'high')
             mode = str(getattr(get, 'mode', '') or 'block')
@@ -511,6 +511,13 @@ class main(object):
         try:
             kv = {}
             for k in ('name', 'pattern', 'level', 'mode', 'on', 'note', 'rate', 'burst'):
+                if k == 'name':
+                    rn = getattr(get, 'rule_name', None)
+                    if rn is None:
+                        rn = getattr(get, 'name', None)
+                    if rn is not None:
+                        kv['name'] = rn
+                    continue
                 if hasattr(get, k):
                     kv[k] = getattr(get, k)
                     if k == 'on':
@@ -1445,7 +1452,7 @@ class main(object):
     def AddHashBlacklist(self, get):
         self._check_perm('admin', get)
         try:
-            n = self.av.add_hash(getattr(get, 'md5', ''), getattr(get, 'name', ''))
+            n = self.av.add_hash(getattr(get, 'md5', ''), getattr(get, 'rule_name', '') or getattr(get, 'name', ''))
             return self._resp(True, {'count': n}, '已加入 MD5 黑名单')
         except Exception as e:
             return self._resp(False, msg=str(e))
@@ -1594,3 +1601,6 @@ for _n in list(vars(main).keys()):
     _fn = getattr(main, _n)
     if callable(_fn):
         setattr(main, _n, _api_guard(_fn))
+
+# 宝塔插件加载器(PluginLoader)按 <插件名>_main 查找入口类
+btfirewall_main = main

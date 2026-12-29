@@ -146,8 +146,9 @@ class AiOptimizer(object):
 
         # 2.2 高频工具UA -> UA黑名单
         for ua in feats.get('tool_uas', []):
-            m = re.search(r'([a-zA-Z][\w\-]{3,20})/[\d.]+', ua)
-            token = m.group(1).lower() if m else None
+            # 只提取真实工具名且必须紧跟 /版本号, 避免把 Mozilla/5.0 误当成工具名
+            m = re.search(r'(sqlmap|nikto|nmap|masscan|gobuster|dirbuster|hydra|wpscan|python|curl|go-http|zgrab)[\w\-]*/[\d.]+', ua, re.I)
+            token = m.group(0).rsplit('/', 1)[0].lower() if m else None
             if token and len(token) > 3 and not any(
                     token in r['pattern'] for r in existing.get('ua', [])):
                 pat = r'\b%s\b' % re.escape(token)
@@ -209,24 +210,49 @@ class AiOptimizer(object):
         seen = {x.get('pattern') for x in old}
         for it in items:
             if it['pattern'] not in seen:
+                seen.add(it['pattern'])
                 it['ts'] = int(time.time())
                 old.append(it)
         F.write_json(path, old[-200:])
 
+    @staticmethod
+    def _is_bogus_pending(it):
+        """浏览器 UA 标识被误当成工具名生成的候选规则(mozilla 等)不可采纳"""
+        if it.get('type') != 'ua':
+            return False
+        return bool(re.match(r'^\\b(mozilla|applewebkit|chrome|safari|firefox|edge|opera|version|gecko)\\b$',
+                             str(it.get('pattern') or ''), re.I))
+
     def get_pending(self):
-        return F.read_json(os.path.join(VER_DIR, 'pending_rules.json'), []) or []
+        items = F.read_json(os.path.join(VER_DIR, 'pending_rules.json'), []) or []
+        seen, out = set(), []
+        for it in items:
+            pat = it.get('pattern')
+            if not pat or self._is_bogus_pending(it):
+                continue
+            key = (it.get('type'), pat)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(it)
+        return out
 
     def approve_pending(self, pattern, approve=True):
         items = self.get_pending()
         left = []
-        n = 0
+        n, added_types = 0, set()
         for it in items:
             if it.get('pattern') == pattern:
-                if approve:
-                    RuleEngine().add_rule(it['type'], it['name'], it['pattern'],
-                                          level='medium', mode='block',
-                                          note='人工确认:' + it.get('reason', ''), source='auto-approved')
-                    n += 1
+                if approve and it.get('type') not in added_types:
+                    added_types.add(it.get('type'))
+                    try:
+                        RuleEngine().add_rule(it['type'], it['name'], it['pattern'],
+                                              level='medium', mode='block',
+                                              note='人工确认:' + it.get('reason', ''), source='auto-approved')
+                    except ValueError:
+                        # 规则已存在(例如上一次采纳已写入)时继续清理待确认项, 不报错
+                        pass
+                n += 1
             else:
                 left.append(it)
         F.write_json(os.path.join(VER_DIR, 'pending_rules.json'), left)
